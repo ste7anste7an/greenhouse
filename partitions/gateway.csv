@@ -1,0 +1,5 @@
+# Name,     Type, SubType, Offset,  Size
+nvs,        data, nvs,     0x9000,  0x5000
+# Leave the Arduino boot helper's 0xe000-0xffff range available.
+factory,    app,  factory, 0x10000, 0x200000
+ghhistory,  data, spiffs,  0x250000, 0x60000
