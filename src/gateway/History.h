@@ -10,8 +10,19 @@ struct Reading {
   uint16_t sequence;
   int16_t probe;
   uint16_t batteryMv;
-  uint8_t live;
-  uint8_t reserved;
+  uint8_t flags;  // Bit 0 marks a live sample. Bits 1-7 store battery percent plus one when known.
+  uint8_t humidityPlusOne;  // 0 for missing or legacy records, otherwise whole % RH plus one
+
+  bool isLive() const { return (flags & 1) != 0; }
+
+  static uint8_t liveFlags(uint8_t batteryPercent) {
+    return batteryPercent <= 100 ? ((batteryPercent + 1) << 1) | 1 : 1;
+  }
+
+  int batteryPercent() const {
+    const int value = flags >> 1;
+    return value <= 101 ? value - 1 : -1;
+  }
 };
 
 static_assert(sizeof(Reading) == 24, "On-flash history record changed");
@@ -20,6 +31,7 @@ class History {
  public:
   bool begin();
   bool append(const Reading& reading);
+  bool clear();
   const Reading& at(size_t index) const;
   const Reading* find(uint32_t nodeSession, uint16_t sequence) const;
   size_t size() const { return count_; }
@@ -35,5 +47,6 @@ class History {
   size_t count_ = 0;
   size_t activeRecords_ = 0;
   bool mounted_ = false;
+  bool ready_ = false;
   bool writable_ = false;
 };

@@ -18,4 +18,5 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
                     const char* pushToken, const char* pushUser, int16_t lowerLimit, int16_t upperLimit,
                     bool lowerAlert, bool upperAlert, bool offlineAlert, const String& pushStatus,
                     uint16_t interval, bool paired,
-                    const char* pairingStatus, const TemperatureLedSettings* temperatureLed = nullptr);
+                    const char* pairingStatus, const TemperatureLedSettings* temperatureLed = nullptr,
+                    const String& bluetooth = String());

@@ -24,11 +24,19 @@
 #include "Pushover.h"
 #include "SecureRadio.h"
 #include "WebLogin.h"
+#ifdef GREENHOUSE_BLE_SENSOR
+#include "BleThermometers.h"
+#endif
 
 namespace {
 
 constexpr uint32_t ConnectTimeout = 15000;
 constexpr uint32_t ReconnectDelay = 60000;
+#ifdef GREENHOUSE_BLE_SENSOR
+constexpr wifi_ps_type_t WifiPowerSave = WIFI_PS_MIN_MODEM;
+#else
+constexpr wifi_ps_type_t WifiPowerSave = WIFI_PS_NONE;
+#endif
 constexpr uint32_t RadioSessionTimeout = 7000;
 constexpr char Realm[] = "Greenhouse";
 constexpr char CentralEurope[] = "CET-1CEST,M3.5.0,M10.5.0/3";
@@ -99,8 +107,19 @@ DNSServer setupDns;
 History history;
 Pushover pushover;
 RadioSettings radioSettings;
+#ifndef GREENHOUSE_BLE_SENSOR
 SecureRadio radio;
 GatewayPairing pairing;
+#else
+constexpr char BleAddressKey[] = "bleSensor";
+constexpr uint32_t BleReadingTimeout = 5 * 60 * 1000;
+constexpr uint8_t NoBleAddress[6]{};
+uint8_t bleAddress[6]{};
+uint16_t bleSequence;
+uint32_t lastBleLog;
+bool haveBleLog;
+uint16_t bleHumidity = gh::InvalidHumidity;
+#endif
 Settings settings{};
 char installationName[sizeof(gh::SetupWifi::ssid)];
 const gh::SetupWifi& setupWifi = radioSettings.setupWifi();
@@ -109,9 +128,14 @@ String csrf;
 String apName;
 String pushStatus = "No message sent yet.";
 bool settingsStorage;
+#ifndef GREENHOUSE_BLE_SENSOR
 bool espNowReady;
 bool radioSession;
 bool radioConnected;
+uint32_t radioActivity;
+uint16_t activeInterval = gh::Interval;
+int8_t sensorRssi = gh::UnknownRssi;
+#endif
 bool apRunning;
 bool qrVisible;
 gh::SetupTarget qrTarget = gh::SetupTarget::Proxy;
@@ -128,8 +152,6 @@ uint32_t lastAttempt;
 uint32_t gatewaySession;
 uint32_t pushConfigVersion;
 uint32_t lastContact;
-uint32_t radioActivity;
-uint16_t activeInterval = gh::Interval;
 bool heardSensor;
 std::atomic<bool> ntpSynchronized{false};
 Alarm offline;
@@ -137,7 +159,6 @@ Alarm lowTemperature;
 Alarm highTemperature;
 int16_t lastValidProbe = gh::InvalidTemperature;
 int8_t coreRssi = gh::UnknownRssi;
-int8_t sensorRssi = gh::UnknownRssi;
 Reading latestLive{};
 bool haveLiveReading;
 
@@ -159,6 +180,7 @@ uint8_t currentChannel() {
 }
 
 void startRadio() {
+#ifndef GREENHOUSE_BLE_SENSOR
   if (!espNowReady) {
     if (radioSettings.paired()) {
       espNowReady = radio.begin(radioSettings.pairing(), true);
@@ -167,6 +189,7 @@ void startRadio() {
       radio.open();
     }
   }
+#endif
 }
 
 void startAccessPoint() {
@@ -212,7 +235,7 @@ void serviceWifi() {
         WiFi.softAPdisconnect(true);
         apRunning = false;
       }
-      esp_wifi_set_ps(WIFI_PS_NONE);
+      esp_wifi_set_ps(WifiPowerSave);
       configTzTime(CentralEurope, "europe.pool.ntp.org", "pool.ntp.org", "time.cloudflare.com");
       Serial.printf("Gateway: http://%s/ on Wi-Fi channel %u\n",
                     WiFi.localIP().toString().c_str(), currentChannel());
@@ -265,6 +288,14 @@ const char* temperatureAlarm() {
   return "";
 }
 
+void updateTemperature(int16_t temperature) {
+  if (lastValidProbe != temperature) {
+    lastValidProbe = temperature;
+    checkTemperatureLimits();
+  }
+}
+
+#ifndef GREENHOUSE_BLE_SENSOR
 void processReading(const gh::Data& data) {
   const uint32_t now = gh::unixTime();
   const int8_t proxyRssi = radio.rssi();
@@ -278,14 +309,13 @@ void processReading(const gh::Data& data) {
       Serial.println("History write failed; sensor will retry this reading");
       return;
     }
-    if (reading.live) {
+    if (reading.isLive()) {
       latestLive = reading;
       haveLiveReading = true;
       coreRssi = proxyRssi;
       sensorRssi = gh::UnknownRssi;
       if (gh::validTemperature(reading.probe)) {
-        lastValidProbe = reading.probe;
-        checkTemperatureLimits();
+        updateTemperature(reading.probe);
       }
     }
   }
@@ -380,6 +410,48 @@ void serviceRadio() {
   }
 }
 
+#else
+bool bleConfigured() {
+  return memcmp(bleAddress, NoBleAddress, sizeof(bleAddress)) != 0;
+}
+
+void serviceBle() {
+  if (!bleConfigured() || gh::bleScanState() != gh::BleScanState::Scanning) {
+    return;
+  }
+  gh::BleThermometer device;
+  const bool found = gh::readBleThermometer(bleAddress, device);
+  const uint32_t now = millis();
+  if (!found || !gh::validTemperature(device.temperature) || now - device.temperatureAt >= BleReadingTimeout) {
+    offline.active = now - lastContact >= BleReadingTimeout;
+    coreRssi = found && now - device.seenAt < BleReadingTimeout ? device.rssi : gh::UnknownRssi;
+    if (offline.active) {
+      haveLiveReading = false;
+      bleHumidity = gh::InvalidHumidity;
+    }
+    return;
+  }
+
+  lastContact = device.temperatureAt;
+  heardSensor = true;
+  offline.active = false;
+  coreRssi = device.rssi;
+  bleHumidity = now - device.humidityAt < BleReadingTimeout ? device.humidity : gh::InvalidHumidity;
+  const uint8_t humidity = bleHumidity == gh::InvalidHumidity ? 0 : (bleHumidity + 50) / 100 + 1;
+  latestLive = {gatewaySession, gatewaySession, gh::unixTime(), static_cast<int32_t>(esp_timer_get_time() / 1000000),
+                bleSequence, device.temperature, 0, Reading::liveFlags(device.batteryPercent), humidity};
+  haveLiveReading = true;
+  updateTemperature(device.temperature);
+  if (!haveBleLog || now - lastBleLog >= radioSettings.interval() * 1000UL) {
+    haveBleLog = true;
+    lastBleLog = now;
+    if (history.append(latestLive)) {
+      ++bleSequence;
+    }
+  }
+}
+#endif
+
 bool keysConfigured() {
   return settings.pushToken[0] && settings.pushUser[0];
 }
@@ -422,9 +494,11 @@ void queueTemperatureAlarm(PushKind kind, const Alarm& alarm, int16_t limit) {
 
 void servicePushover() {
   const uint32_t now = millis();
+#ifndef GREENHOUSE_BLE_SENSOR
   if (radioSettings.paired() && now - lastContact >= 3000UL * activeInterval) {
     offline.active = true;
   }
+#endif
 
   PushResult result;
   if (pushover.poll(result)) {
@@ -463,7 +537,11 @@ void servicePushover() {
 
   if (settings.offlineAlert && alarmDue(offline, now)) {
     queuePush(PushKind::Offline, offline.active,
+#ifdef GREENHOUSE_BLE_SENSOR
+              offline.active ? "No greenhouse Bluetooth temperature received in five minutes."
+#else
               offline.active ? "No greenhouse readings received in three sampling intervals."
+#endif
                              : "The greenhouse sensor is back online.");
   } else if (settings.lowerAlert && alarmDue(lowTemperature, now)) {
     queueTemperatureAlarm(PushKind::BelowLimit, lowTemperature, settings.lowerLimit);
@@ -718,6 +796,7 @@ void saveSampling() {
   returnToSettings();
 }
 
+#ifndef GREENHOUSE_BLE_SENSOR
 void useNewPairing() {
   radio.end();
   espNowReady = false;
@@ -746,12 +825,133 @@ void saveRadioPassword() {
   }
   returnToSettings();
 }
+#else
+void formatBleAddress(const uint8_t* address, char (&text)[18]) {
+  snprintf(text, sizeof(text), "%02X:%02X:%02X:%02X:%02X:%02X",
+           address[0], address[1], address[2], address[3], address[4], address[5]);
+}
+
+String bluetoothSettings() {
+  String page = F("<section id=\"bluetooth-sensor\"><h2>Bluetooth sensor</h2>"
+                  "<p>Select your MJ_HT_V1 (LYWSDCGQ) monitor from the devices in range.</p>"
+                  "<form method=\"post\" action=\"/settings/bluetooth\"><input type=\"hidden\" name=\"csrf\" value=\"");
+  page += csrf;
+  page += F("\"><label for=\"bleAddress\">Monitor</label><select name=\"bleAddress\" id=\"bleAddress\">"
+            "<option value=\"\">None</option>");
+  gh::BleThermometer devices[gh::BleDiscoveryCapacity];
+  gh::nearbyBleThermometers(devices);
+  const uint32_t now = millis();
+  bool selectedListed = false;
+  size_t nearby = 0;
+  for (const auto& device : devices) {
+    if (!device.detected || now - device.seenAt >= BleReadingTimeout) {
+      continue;
+    }
+    ++nearby;
+    const bool selected = memcmp(bleAddress, device.address, sizeof(bleAddress)) == 0;
+    selectedListed |= selected;
+    char address[18];
+    formatBleAddress(device.address, address);
+    page += F("<option value=\"");
+    page += address;
+    page += F("\"");
+    if (selected) {
+      page += F(" selected");
+    } else if (device.encrypted) {
+      page += F(" disabled");
+    }
+    page += F(">MJ_HT_V1 ");
+    page += address;
+    if (gh::validRssi(device.rssi)) {
+      page += F(" · ");
+      page += String(static_cast<int>(device.rssi));
+      page += F(" dBm");
+    }
+    if (device.encrypted) {
+      page += F(" · Encrypted");
+    }
+    page += F("</option>");
+  }
+  if (bleConfigured() && !selectedListed) {
+    char address[18];
+    formatBleAddress(bleAddress, address);
+    page += F("<option selected value=\"");
+    page += address;
+    page += F("\">");
+    page += address;
+    page += F(" · Out of range</option>");
+  }
+  page += F("</select><button>Use this monitor</button></form>");
+  if (gh::bleScanState() == gh::BleScanState::Failed) {
+    page += F("<p>Bluetooth scanning failed.</p>");
+  } else if (nearby == 0) {
+    page += F("<p>No monitors seen yet. Keep the monitor near the CYD and refresh after a few seconds.</p>");
+  }
+  page += F("<form method=\"get\" action=\"/settings#bluetooth-sensor\">"
+            "<button>Refresh Bluetooth list</button></form></section>");
+  return page;
+}
+
+void saveBluetoothSensor() {
+  if (!authorize(true)) {
+    return;
+  }
+  const String value = web.arg("bleAddress");
+  char current[18];
+  formatBleAddress(bleAddress, current);
+  if (value == current || (value.isEmpty() && !bleConfigured())) {
+    returnToSettings();
+    return;
+  }
+  uint8_t updated[6]{};
+  if (!value.isEmpty()) {
+    gh::BleThermometer devices[gh::BleDiscoveryCapacity];
+    gh::nearbyBleThermometers(devices);
+    const uint32_t now = millis();
+    for (const auto& device : devices) {
+      if (device.detected && !device.encrypted && now - device.seenAt < BleReadingTimeout) {
+        char address[18];
+        formatBleAddress(device.address, address);
+        if (value == address) {
+          memcpy(updated, device.address, sizeof(updated));
+          break;
+        }
+      }
+    }
+    if (memcmp(updated, NoBleAddress, sizeof(updated)) == 0) {
+      web.send(400, "text/plain", "Refresh Settings and choose a monitor that is in range.");
+      return;
+    }
+  }
+  if (!settingsStorage || preferences.putBytes(BleAddressKey, updated, sizeof(updated)) != sizeof(updated)) {
+    web.send(500, "text/plain", "Could not save the Bluetooth monitor.");
+    return;
+  }
+  memcpy(bleAddress, updated, sizeof(updated));
+  gh::followBleThermometer(bleAddress);
+  heardSensor = haveLiveReading = haveBleLog = false;
+  bleHumidity = gh::InvalidHumidity;
+  lastValidProbe = gh::InvalidTemperature;
+  coreRssi = gh::UnknownRssi;
+  offline = lowTemperature = highTemperature = {};
+  ++pushConfigVersion;
+  lastContact = millis();
+  returnToSettings();
+}
+#endif
 
 const char* sensorStatus() {
+#ifdef GREENHOUSE_BLE_SENSOR
+  return gh::bleScanState() == gh::BleScanState::Failed ? "Bluetooth unavailable" :
+         !bleConfigured() ? "Select Bluetooth sensor" :
+         offline.active ? "Bluetooth sensor offline" :
+         heardSensor ? "Bluetooth sensor online" : "Waiting for Bluetooth readings";
+#else
   return !radioSettings.paired() ? "Sensor is unpaired" :
          !espNowReady ? "ESP-NOW unavailable" :
          offline.active ? "Sensor offline" :
          heardSensor ? "Sensor online" : "Waiting for sensor";
+#endif
 }
 
 constexpr int HeaderHeight = 50;
@@ -889,8 +1089,12 @@ void drawStatusHeader() {
   display.setTextColor(TFT_WHITE);
   display.drawString("Greenhouse", 12, 13);
 #ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_BLE_SENSOR
+  drawTouchButton(ButtonX, display.width() - 2 * ButtonX, "Proxy QR");
+#else
   drawTouchButton(ButtonX, ButtonWidth, "Proxy QR");
   drawTouchButton(display.width() - ButtonX - ButtonWidth, ButtonWidth, "Sensor QR");
+#endif
 #endif
 }
 
@@ -1024,6 +1228,18 @@ void updateDisplay(bool redraw = false) {
   } else {
     strlcpy(lines[3], sensorStatus(), sizeof(lines[3]));
   }
+#ifdef GREENHOUSE_BLE_SENSOR
+  if (gh::validRssi(coreRssi)) {
+    snprintf(lines[4], sizeof(lines[4]), "Bluetooth RSSI %d dBm", coreRssi);
+  } else {
+    strlcpy(lines[4], "Bluetooth RSSI --", sizeof(lines[4]));
+  }
+  if (bleHumidity != gh::InvalidHumidity) {
+    snprintf(lines[5], sizeof(lines[5]), "Humidity %.1f%% RH", bleHumidity / 100.0);
+  } else {
+    strlcpy(lines[5], "Humidity --", sizeof(lines[5]));
+  }
+#else
   if (!offline.active && gh::validRssi(coreRssi)) {
     snprintf(lines[4], sizeof(lines[4]), "ESP-NOW Proxy RX %d dBm", coreRssi);
   } else {
@@ -1034,15 +1250,25 @@ void updateDisplay(bool redraw = false) {
   } else {
     strlcpy(lines[5], "ESP-NOW Sensor RX --", sizeof(lines[5]));
   }
+#endif
   if (!history.writable()) {
     strlcpy(lines[6], "History storage unavailable", sizeof(lines[6]));
   }
 #ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_BLE_SENSOR
+  const int batteryPercent = latestLive.batteryPercent();
+  if (haveLiveReading && batteryPercent >= 0) {
+    snprintf(lines[7], sizeof(lines[7]), "Sensor battery %d%%", batteryPercent);
+  } else {
+    strlcpy(lines[7], "Sensor battery --", sizeof(lines[7]));
+  }
+#else
   if (haveLiveReading && latestLive.batteryMv) {
     snprintf(lines[7], sizeof(lines[7]), "Sensor battery %.2f V", latestLive.batteryMv / 1000.0);
   } else {
     strlcpy(lines[7], "Sensor battery -- V", sizeof(lines[7]));
   }
+#endif
 #else
   else {
     snprintf(lines[6], sizeof(lines[6]), "%u readings saved", static_cast<unsigned>(history.size()));
@@ -1139,6 +1365,12 @@ void serviceDisplay() {
       qrVisible = false;
       updateDisplay(true);
     } else if (!qrVisible && y >= ButtonY && y < ButtonY + ButtonHeight && gh::validSetupWifi(setupWifi)) {
+#ifdef GREENHOUSE_BLE_SENSOR
+      if (x >= ButtonX && x < proxyDisplay.width() - ButtonX) {
+        qrVisible = true;
+        drawSetupQr();
+      }
+#else
       const int right = proxyDisplay.width() - ButtonX - ButtonWidth;
       const bool proxy = x >= ButtonX && x < ButtonX + ButtonWidth;
       const bool sensor = x >= right && x < right + ButtonWidth;
@@ -1148,6 +1380,7 @@ void serviceDisplay() {
         drawSetupQr();
         Serial.println(proxy ? "Proxy setup QR selected" : "Sensor setup QR selected");
       }
+#endif
     }
   }
   if (screenAwake && now - lastScreenTouch >= ScreenTimeout) {
@@ -1164,26 +1397,50 @@ void sendHistory() {
   if (!authorize()) {
     return;
   }
+  web.sendHeader("X-CSRF-Token", csrf);
   web.setContentLength(CONTENT_LENGTH_UNKNOWN);
   web.send(200, "application/json", "");
   char latest[12] = "null";
   if (haveLiveReading) {
     snprintf(latest, sizeof(latest), "%d", latestLive.probe);
   }
-  char start[256];
+  char start[320];
+#ifdef GREENHOUSE_BLE_SENSOR
+  char humidity[8] = "null";
+  char battery[8] = "null";
+  if (bleHumidity != gh::InvalidHumidity) {
+    snprintf(humidity, sizeof(humidity), "%u", bleHumidity);
+  }
+  const int batteryPercent = latestLive.batteryPercent();
+  if (haveLiveReading && batteryPercent >= 0) {
+    snprintf(battery, sizeof(battery), "%d", batteryPercent);
+  }
+  snprintf(start, sizeof(start),
+           "{\"sensor\":\"%s\",\"alarm\":\"%s\",\"storage\":%s,\"clock\":%s,\"latest\":%s,"
+           "\"batteryMv\":0,\"interval\":%u,\"bluetooth\":true,\"humidity\":%s,\"batteryPercent\":%s,\"rows\":[",
+           sensorStatus(), temperatureAlarm(), history.writable() ? "true" : "false", gh::unixTime() ? "true" : "false",
+           latest, radioSettings.interval(), humidity, battery);
+#else
   snprintf(start, sizeof(start),
            "{\"sensor\":\"%s\",\"alarm\":\"%s\",\"storage\":%s,\"clock\":%s,\"latest\":%s,"
            "\"batteryMv\":%u,\"interval\":%u,\"rows\":[",
            sensorStatus(), temperatureAlarm(), history.writable() ? "true" : "false", gh::unixTime() ? "true" : "false",
            latest, static_cast<unsigned>(haveLiveReading ? latestLive.batteryMv : 0), radioSettings.interval());
+#endif
   web.sendContent(start);
   String chunk;
   chunk.reserve(768);
   for (size_t index = 0; index < history.size() && web.client().connected(); ++index) {
     const Reading& reading = history.at(index);
     char row[64];
+#ifdef GREENHOUSE_BLE_SENSOR
+    snprintf(row, sizeof(row), "%s[%lu,%d,%u,%d,%d]", index ? "," : "",
+             static_cast<unsigned long>(readingTime(reading)), reading.probe, reading.batteryMv,
+             static_cast<int>(reading.humidityPlusOne) - 1, reading.batteryPercent());
+#else
     snprintf(row, sizeof(row), "%s[%lu,%d,%u]", index ? "," : "",
              static_cast<unsigned long>(readingTime(reading)), reading.probe, reading.batteryMv);
+#endif
     chunk += row;
     if (chunk.length() >= 640) {
       web.sendContent(chunk);
@@ -1193,6 +1450,18 @@ void sendHistory() {
   chunk += "]}";
   web.sendContent(chunk);
   web.sendContent("");
+}
+
+void clearHistory() {
+  if (!authorize(true)) {
+    return;
+  }
+  if (!history.clear()) {
+    web.send(500, "text/plain", "Could not finish clearing history. Check history storage and try again.");
+    return;
+  }
+  web.sendHeader("Location", "/history");
+  web.send(303);
 }
 
 void showDashboard() {
@@ -1218,6 +1487,7 @@ void startWeb() {
     }
   });
   web.on("/api/history", HTTP_GET, sendHistory);
+  web.on("/history/clear", HTTP_POST, clearHistory);
   web.on("/settings", HTTP_GET, [] {
     if (authorize()) {
 #ifdef GREENHOUSE_CYD_PROXY
@@ -1229,7 +1499,11 @@ void startWeb() {
                settingsPage(csrf, settings.ssid, settings.wifiPassword[0] != 0, settings.pushToken,
                             settings.pushUser, settings.lowerLimit, settings.upperLimit, settings.lowerAlert,
                             settings.upperAlert, settings.offlineAlert, pushStatus, radioSettings.interval(),
+#ifdef GREENHOUSE_BLE_SENSOR
+                            false, "", led, bluetoothSettings()));
+#else
                             radioSettings.paired(), pairing.status(), led));
+#endif
     }
   });
   web.on("/settings/wifi", HTTP_POST, saveWifi);
@@ -1242,7 +1516,11 @@ void startWeb() {
 #endif
   web.on("/settings/test", HTTP_POST, testPush);
   web.on("/settings/sampling", HTTP_POST, saveSampling);
+#ifdef GREENHOUSE_BLE_SENSOR
+  web.on("/settings/bluetooth", HTTP_POST, saveBluetoothSensor);
+#else
   web.on("/settings/radio", HTTP_POST, saveRadioPassword);
+#endif
   web.begin();
 }
 
@@ -1279,7 +1557,7 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);
   esp_wifi_set_country_code("NL", false);
-  esp_wifi_set_ps(WIFI_PS_NONE);
+  esp_wifi_set_ps(WifiPowerSave);
   lastContact = millis();
 
   uint8_t mac[6]{};
@@ -1291,10 +1569,12 @@ void setup() {
     Serial.println("Could not finish a pending proxy settings reset");
   }
 #endif
+#ifndef GREENHOUSE_BLE_SENSOR
   activeInterval = radioSettings.interval();
   if (!radioSettings.paired()) {
     Serial.println("ESP-NOW unpaired. Open Sensor pairing in Settings.");
   }
+#endif
   snprintf(installationName, sizeof(installationName), "Greenhouse-%02X%02X%02X", mac[3], mac[4], mac[5]);
   gatewaySession = esp_random();
   csrf = randomHex(16);
@@ -1310,6 +1590,12 @@ void setup() {
       }
     }
     webPassword = preferences.getString(gh::WebPasswordKey, "");
+#ifdef GREENHOUSE_BLE_SENSOR
+    if (preferences.getType(BleAddressKey) == PT_BLOB &&
+        preferences.getBytesLength(BleAddressKey) == sizeof(bleAddress)) {
+      preferences.getBytes(BleAddressKey, bleAddress, sizeof(bleAddress));
+    }
+#endif
 #ifdef GREENHOUSE_CYD_PROXY
     TemperatureLedSettings savedLed;
     if (preferences.getType(TemperatureLedKey) == PT_BLOB &&
@@ -1335,13 +1621,18 @@ void setup() {
   } else {
     Serial.printf("History loaded: %u readings\n", static_cast<unsigned>(history.size()));
   }
+#ifdef GREENHOUSE_BLE_SENSOR
+  gh::followBleThermometer(bleAddress);
+  gh::startBleScan();
+#else
   for (size_t index = history.size(); index != 0; --index) {
-    if (history.at(index - 1).live) {
+    if (history.at(index - 1).isLive()) {
       latestLive = history.at(index - 1);
       haveLiveReading = true;
       break;
     }
   }
+#endif
   if (!pushover.begin()) {
     pushStatus = "Could not start the Pushover worker.";
   }
@@ -1377,6 +1668,9 @@ void loop() {
   if (apRunning) {
     setupDns.processNextRequest();
   }
+#ifdef GREENHOUSE_BLE_SENSOR
+  serviceBle();
+#else
   char code[MaxPairingCodeLength + 1]{};
   if (radioSettings.takePairingCode(code)) {
     Serial.println(pairing.arm(radio, code) ? "Pairing window open" : "Could not open pairing window");
@@ -1386,6 +1680,7 @@ void loop() {
     useNewPairing();
   }
   serviceRadio();
+#endif
   web.handleClient();
   servicePushover();
 #ifdef GREENHOUSE_CYD_PROXY

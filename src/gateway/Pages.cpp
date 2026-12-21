@@ -22,7 +22,12 @@ const char Head[] PROGMEM = R"HTML(<!doctype html>
   p { margin: 8px 0; }
   .muted, small { color: #4a6053; }
   #temperature { font-size: clamp(2.2rem, 8vw, 3.4rem); line-height: 1.1; font-weight: 650; }
-  canvas { display: block; width: 100%; height: 245px; }
+  canvas { display: block; width: 100%; height: 245px; touch-action: pan-y; cursor: crosshair; }
+  .chart-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-bottom: 10px; }
+  .chart-controls label { margin-top: 0; }
+  .chart-zoom { display: flex; flex-wrap: wrap; gap: 6px; }
+  #chart-plot { position: relative; }
+  #chart-selection { position: absolute; top: 14px; bottom: 33px; pointer-events: none; background: #1d785433; border-inline: 1px solid #1d7854; }
   table { width: 100%; border-collapse: collapse; text-align: left; font-variant-numeric: tabular-nums; }
   th, td { padding: 9px 5px; border-bottom: 1px solid #e0e8df; }
   td:last-child, th:last-child { text-align: right; }
@@ -32,6 +37,7 @@ const char Head[] PROGMEM = R"HTML(<!doctype html>
   label { display: block; margin: 12px 0 6px; }
   input:not([type=checkbox]) { display: block; width: min(100%, 400px); padding: 9px; border: 1px solid #aebfb2; border-radius: 6px; font: inherit; }
   input[type=color] { width: 5rem; height: 2.5rem; padding: 4px; }
+  select { display: block; max-width: 100%; padding: 8px; border: 1px solid #aebfb2; border-radius: 6px; font: inherit; }
   form button { margin-top: 12px; }
   [hidden] { display: none; }
 </style></head><body>
@@ -60,32 +66,73 @@ static const char Dashboard[] PROGMEM = R"HTML(
   <section aria-label="Latest reading">
     <h1>Latest temperature</h1>
     <div id="temperature">—</div>
+    <p id="humidity-line" hidden>Relative humidity <span id="humidity">—</span></p>
     <p class="muted">Sensor battery <span id="battery">—</span></p>
     <p id="status" class="muted" role="status">Loading readings…</p>
   </section>
   <section>
-    <h2>Temperature history</h2>
+    <h2>History chart</h2>
+    <div class="chart-controls">
+      <div>
+        <label for="history-metric">Measurement</label>
+        <select id="history-metric">
+          <option value="temperature">Temperature (°C)</option>
+          <option value="humidity" id="humidity-option" disabled>Humidity (% RH)</option>
+          <option value="battery" id="battery-option">Battery</option>
+        </select>
+      </div>
+      <div>
+        <label for="history-period">Time range</label>
+        <select id="history-period">
+          <option value="600">Last 10 minutes</option>
+          <option value="1800">Last 30 minutes</option>
+          <option value="3600">Last hour</option>
+          <option value="10800">Last 3 hours</option>
+          <option value="21600">Last 6 hours</option>
+          <option value="43200">Last 12 hours</option>
+          <option value="86400">Last 24 hours</option>
+          <option value="259200">Last 3 days</option>
+          <option value="604800">Last 7 days</option>
+          <option value="0" selected>All history</option>
+        </select>
+      </div>
+      <div class="chart-zoom" aria-label="Chart zoom">
+        <button id="zoom-in" type="button" disabled>Zoom in</button>
+        <button id="zoom-out" type="button" disabled>Zoom out</button>
+        <button id="zoom-reset" type="button" disabled>Reset zoom</button>
+      </div>
+    </div>
     <p id="chart-note" class="muted" hidden></p>
-    <canvas id="chart" role="img" aria-label="Temperature over time in degrees Celsius" hidden></canvas>
+    <div id="chart-plot" hidden>
+      <canvas id="chart" role="img" aria-label="Temperature over time"></canvas>
+      <div id="chart-selection" hidden></div>
+    </div>
   </section>
   <section id="history" hidden>
     <h2>Readings</h2>
-    <table>
-      <thead><tr><th scope="col">Local time</th><th scope="col">Temperature</th><th scope="col">Battery</th></tr></thead>
+    <p id="table-note" class="muted" hidden>No saved readings in this time range.</p>
+    <table id="reading-table">
+      <thead><tr><th scope="col">Local time</th><th scope="col">Temperature</th>
+        <th id="humidity-column" scope="col" hidden>Humidity</th><th scope="col">Battery</th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
-    <div class="controls">
+    <div class="controls" id="page-controls">
       <button id="newer" type="button">Newer</button>
       <span id="range"></span>
       <button id="older" type="button">Older</button>
     </div>
+    <form id="clear-history" method="post" action="/history/clear">
+      <input id="history-csrf" type="hidden" name="csrf">
+      <button id="clear-history-button" disabled>Clear history</button>
+    </form>
   </section>
 </main>
 <script>
   const element = id => document.getElementById(id);
   const invalid = -32768;
   const formatTemperature = value => value === invalid ? 'Probe unavailable' : (value / 100).toFixed(2) + ' °C';
-  const formatBattery = millivolts => millivolts ? (millivolts / 1000).toFixed(2) + ' V' : '—';
+  const formatBattery = (millivolts, percent) => Number.isInteger(percent) && percent >= 0
+    ? percent + '%' : millivolts ? (millivolts / 1000).toFixed(2) + ' V' : '—';
   const localDate = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium'});
   const tickDate = new Intl.DateTimeFormat(undefined, {month: 'short', day: 'numeric'});
   const localClock = new Intl.DateTimeFormat('en-GB', {
@@ -99,18 +146,60 @@ static const char Dashboard[] PROGMEM = R"HTML(
   let sampleInterval = 600;
   let rows = [];
   let currentPage = 0;
+  let showHumidity = false;
+  let visibleRows = [];
+  let zoomedRange = null;
+  let chartPlot = null;
+  let drag = null;
 
-  function drawChart() {
+  function selectedRange() {
+    const seconds = Number(element('history-period').value);
+    if (seconds) {
+      const end = Math.floor(Date.now() / 1000);
+      return {start: end - seconds, end};
+    }
+    for (let index = rows.length - 1; index >= 0; index--) {
+      if (rows[index][0]) {
+        const start = rows[index][0];
+        const end = rows[0][0];
+        return start === end ? {start: start - sampleInterval / 2, end: end + sampleInterval / 2} : {start, end};
+      }
+    }
+    return null;
+  }
+
+  function selectedMetric() {
+    switch (element('history-metric').value) {
+      case 'humidity':
+        return {name: 'Humidity', unit: '% RH', digits: 1, step: 1, percent: true,
+                read: row => row[3] >= 0 ? row[3] : null};
+      case 'battery':
+        return showHumidity
+          ? {name: 'Battery', unit: '%', digits: 1, step: 1, percent: true,
+             read: row => row[4] >= 0 ? row[4] : null}
+          : {name: 'Battery voltage', unit: 'V', digits: 2, step: 0.05,
+             read: row => row[2] ? row[2] / 1000 : null};
+      default:
+        return {name: 'Temperature', unit: '°C', digits: 1, step: 0.5,
+                read: row => row[1] !== invalid ? row[1] / 100 : null};
+    }
+  }
+
+  function drawChart(range) {
     const canvas = element('chart');
     const note = element('chart-note');
-    const points = rows.filter(row => row[0]).reverse();
-    const valid = points.filter(row => row[1] !== invalid);
+    const metric = selectedMetric();
+    const points = visibleRows.filter(row => row[0]).reverse().map(row => [row[0], metric.read(row)]);
+    const valid = points.filter(point => point[1] !== null);
+    chartPlot = null;
     note.hidden = valid.length > 0;
-    canvas.hidden = valid.length === 0;
-    if (canvas.hidden) {
-      note.textContent = rows.length ? 'The graph needs a dated temperature reading.' : 'No readings recorded yet.';
+    element('chart-plot').hidden = valid.length === 0;
+    if (!range || valid.length === 0) {
+      note.textContent = rows.length ? 'No dated ' + metric.name.toLowerCase() + ' readings in this time range.'
+                                    : 'No readings recorded yet.';
       return;
     }
+    canvas.setAttribute('aria-label', metric.name + ' over time (' + metric.unit + ')');
     const width = canvas.clientWidth;
     const height = canvas.clientHeight;
     const ratio = window.devicePixelRatio || 1;
@@ -119,25 +208,27 @@ static const char Dashboard[] PROGMEM = R"HTML(
     const ctx = canvas.getContext('2d');
     ctx.scale(ratio, ratio);
     const bounds = {left: 52, right: width - 9, top: 14, bottom: height - 33};
-    const start = points[0][0];
-    const end = points[points.length - 1][0];
-    const values = valid.map(row => row[1] / 100);
-    const lowest = Math.floor(Math.min(...values));
-    const highest = Math.max(lowest + 2, Math.ceil(Math.max(...values)));
-    const x = time => start === end ? (bounds.left + bounds.right) / 2 :
-      bounds.left + (time - start) / (end - start) * (bounds.right - bounds.left);
-    const y = degrees => bounds.bottom - (degrees - lowest) / (highest - lowest) * (bounds.bottom - bounds.top);
+    const {start, end} = range;
+    chartPlot = {...bounds, start, end};
+    const values = valid.map(point => point[1]);
+    const floor = Math.floor(Math.min(...values) / metric.step) * metric.step;
+    const ceiling = Math.ceil(Math.max(...values) / metric.step) * metric.step;
+    const span = Math.max(4 * metric.step, ceiling - floor);
+    const bottom = (floor + ceiling - span) / 2;
+    const lowest = metric.percent ? Math.max(0, Math.min(bottom, 100 - span)) : bottom;
+    const x = time => bounds.left + (time - start) / (end - start) * (bounds.right - bounds.left);
+    const y = value => bounds.bottom - (value - lowest) / span * (bounds.bottom - bounds.top);
     ctx.font = '12px system-ui, sans-serif';
     ctx.fillStyle = '#4a6053';
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     ctx.strokeStyle = '#d5dfd4';
     for (let tick = 0; tick <= 4; tick++) {
-      const degrees = lowest + (highest - lowest) * tick / 4;
-      ctx.fillText(degrees.toFixed(1), bounds.left - 7, y(degrees));
+      const value = lowest + span * tick / 4;
+      ctx.fillText(value.toFixed(metric.digits), bounds.left - 7, y(value));
       ctx.beginPath();
-      ctx.moveTo(bounds.left, y(degrees));
-      ctx.lineTo(bounds.right, y(degrees));
+      ctx.moveTo(bounds.left, y(value));
+      ctx.lineTo(bounds.right, y(value));
       ctx.stroke();
     }
     ctx.textBaseline = 'top';
@@ -152,15 +243,15 @@ static const char Dashboard[] PROGMEM = R"HTML(
     ctx.lineWidth = 2;
     let previous = null;
     for (const point of points) {
-      if (point[1] === invalid) {
+      if (point[1] === null) {
         previous = null;
         continue;
       }
       const px = x(point[0]);
-      const py = y(point[1] / 100);
+      const py = y(point[1]);
       ctx.beginPath();
       if (previous && point[0] - previous[0] <= 3 * sampleInterval) {
-        ctx.moveTo(x(previous[0]), y(previous[1] / 100));
+        ctx.moveTo(x(previous[0]), y(previous[1]));
         ctx.lineTo(px, py);
         ctx.stroke();
       } else {
@@ -173,37 +264,121 @@ static const char Dashboard[] PROGMEM = R"HTML(
 
   function showTable() {
     element('history').hidden = rows.length === 0;
-    currentPage = Math.min(currentPage, Math.max(Math.ceil(rows.length / pageSize) - 1, 0));
+    element('reading-table').hidden = visibleRows.length === 0;
+    element('page-controls').hidden = visibleRows.length === 0;
+    element('table-note').hidden = visibleRows.length > 0;
+    currentPage = Math.min(currentPage, Math.max(Math.ceil(visibleRows.length / pageSize) - 1, 0));
     const offset = currentPage * pageSize;
     const body = element('rows');
     body.replaceChildren();
-    for (const [timestamp, probe, battery] of rows.slice(offset, offset + pageSize)) {
+    for (const [timestamp, probe, battery, humidity, batteryPercent] of visibleRows.slice(offset, offset + pageSize)) {
       const row = body.insertRow();
       row.insertCell().textContent = timestamp ? formatTimestamp(timestamp, localDate) : 'Time unavailable';
       row.insertCell().textContent = formatTemperature(probe);
-      row.insertCell().textContent = formatBattery(battery);
+      if (showHumidity) row.insertCell().textContent = humidity >= 0 ? humidity + '% RH' : '—';
+      row.insertCell().textContent = formatBattery(battery, batteryPercent);
     }
-    element('range').textContent = (offset + 1) + '–' + Math.min(offset + pageSize, rows.length) + ' of ' + rows.length;
+    element('range').textContent = (offset + 1) + '–' + Math.min(offset + pageSize, visibleRows.length) + ' of ' + visibleRows.length;
     element('newer').disabled = offset === 0;
-    element('older').disabled = offset + pageSize >= rows.length;
+    element('older').disabled = offset + pageSize >= visibleRows.length;
   }
+
+  const minimumZoom = () => Math.min(60, sampleInterval);
+
+  function renderHistory() {
+    const range = zoomedRange || selectedRange();
+    const filtered = zoomedRange || Number(element('history-period').value) > 0;
+    visibleRows = filtered ? rows.filter(row => range && row[0] && row[0] >= range.start && row[0] <= range.end) : rows;
+    drawChart(range);
+    showTable();
+    element('zoom-in').disabled = !chartPlot || range.end - range.start <= minimumZoom();
+    element('zoom-out').disabled = !zoomedRange;
+    element('zoom-reset').disabled = !zoomedRange;
+  }
+
+  function setZoom(start, end) {
+    const base = selectedRange();
+    if (!base) return;
+    const span = Math.max(minimumZoom(), end - start);
+    if (span >= base.end - base.start) {
+      zoomedRange = null;
+    } else {
+      const left = Math.max(base.start, Math.min((start + end - span) / 2, base.end - span));
+      zoomedRange = {start: left, end: left + span};
+    }
+    currentPage = 0;
+    renderHistory();
+  }
+
+  function zoomBy(factor) {
+    const range = zoomedRange || selectedRange();
+    if (!range) return;
+    const center = (range.start + range.end) / 2;
+    const radius = (range.end - range.start) * factor / 2;
+    setZoom(center - radius, center + radius);
+  }
+
+  const canvas = element('chart');
+  const selection = element('chart-selection');
+  const canvasX = event => event.clientX - canvas.getBoundingClientRect().left;
+
+  canvas.onpointerdown = event => {
+    if (!chartPlot || event.button !== 0 || !event.isPrimary) return;
+    const x = canvasX(event);
+    const y = event.clientY - canvas.getBoundingClientRect().top;
+    if (x < chartPlot.left || x > chartPlot.right || y < chartPlot.top || y > chartPlot.bottom) return;
+    drag = {pointer: event.pointerId, anchor: x, plot: chartPlot};
+    canvas.setPointerCapture(event.pointerId);
+  };
+  canvas.onpointermove = event => {
+    if (!drag || drag.pointer !== event.pointerId) return;
+    const x = Math.max(drag.plot.left, Math.min(canvasX(event), drag.plot.right));
+    selection.style.left = Math.min(drag.anchor, x) + 'px';
+    const width = Math.abs(x - drag.anchor);
+    selection.style.width = width + 'px';
+    selection.hidden = width < 8;
+  };
+  canvas.onpointerup = event => {
+    if (!drag || drag.pointer !== event.pointerId) return;
+    const {anchor, plot} = drag;
+    drag = null;
+    selection.hidden = true;
+    const x = Math.max(plot.left, Math.min(canvasX(event), plot.right));
+    if (Math.abs(x - anchor) < 8) return;
+    const time = pixel => plot.start + (pixel - plot.left) * (plot.end - plot.start) / (plot.right - plot.left);
+    setZoom(time(Math.min(anchor, x)), time(Math.max(anchor, x)));
+  };
+  canvas.onpointercancel = event => {
+    if (drag && drag.pointer === event.pointerId) {
+      drag = null;
+      selection.hidden = true;
+    }
+  };
 
   async function refresh() {
     try {
       const response = await fetch('/api/history', {cache: 'no-store'});
       if (!response.ok) throw new Error('History request failed');
       const data = await response.json();
+      const historyToken = response.headers.get('X-CSRF-Token');
+      element('history-csrf').value = historyToken || '';
+      element('clear-history-button').disabled = !historyToken;
       sampleInterval = data.interval;
       element('temperature').textContent = data.latest === null ? '—' : formatTemperature(data.latest);
-      element('battery').textContent = formatBattery(data.batteryMv);
+      showHumidity = data.bluetooth === true;
+      element('humidity-option').disabled = !showHumidity;
+      element('battery-option').textContent = showHumidity ? 'Battery (%)' : 'Battery voltage (V)';
+      element('humidity-line').hidden = !showHumidity;
+      element('humidity-column').hidden = !showHumidity;
+      element('humidity').textContent = data.humidity == null ? '—' : (data.humidity / 100).toFixed(1) + '% RH';
+      element('battery').textContent = formatBattery(data.batteryMv, data.batteryPercent);
       const status = [data.sensor];
       if (data.alarm) status.push(data.alarm);
       if (!data.storage) status.push('History storage unavailable');
       if (!data.clock) status.push('Waiting for network time');
       element('status').textContent = status.join(' · ');
       rows = data.rows.reverse().sort((a, b) => b[0] - a[0]);
-      showTable();
-      drawChart();
+      renderHistory();
     } catch (error) {
       element('status').textContent = 'Could not load readings. Retrying…';
     }
@@ -211,7 +386,16 @@ static const char Dashboard[] PROGMEM = R"HTML(
 
   element('newer').onclick = () => { currentPage--; showTable(); };
   element('older').onclick = () => { currentPage++; showTable(); };
-  window.addEventListener('resize', drawChart);
+  element('clear-history').onsubmit = () => window.confirm('Permanently clear all saved readings?');
+  element('history-metric').onchange = renderHistory;
+  element('history-period').onchange = element('zoom-reset').onclick = () => {
+    zoomedRange = null;
+    currentPage = 0;
+    renderHistory();
+  };
+  element('zoom-in').onclick = () => zoomBy(0.5);
+  element('zoom-out').onclick = () => zoomBy(2);
+  window.addEventListener('resize', renderHistory);
   refresh();
   setInterval(refresh, 30000);
 </script></body></html>
@@ -221,10 +405,12 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
                     const char* pushToken, const char* pushUser, int16_t lowerLimit, int16_t upperLimit,
                     bool lowerAlert, bool upperAlert, bool offlineAlert, const String& pushStatus,
                     uint16_t interval, bool paired,
-                    const char* pairingStatus, const TemperatureLedSettings* temperatureLed) {
+                    const char* pairingStatus, const TemperatureLedSettings* temperatureLed,
+                    const String& bluetooth) {
   const String field = String(F("<input type=\"hidden\" name=\"csrf\" value=\"")) + csrf + F("\">");
   String page;
-  page.reserve(temperatureLed ? 7500 : 6500);
+  page.reserve(temperatureLed ? 7500 + bluetooth.length() : 6500);
+  const bool useBluetooth = !bluetooth.isEmpty();
   page += FPSTR(Head);
   page += F("<header><nav><strong>Greenhouse</strong><a href=\"/history\">History</a></nav></header>"
             "<main><h1>Settings</h1><section><h2>Home Wi-Fi</h2>"
@@ -241,27 +427,36 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
     page += F(" checked");
   }
   page += F("> Open network</label><button>Save Wi-Fi</button></form></section>"
-            "<section><h2>Setup Wi-Fi</h2><p class=\"muted\">The proxy and paired sensor use this password "
-            "for their setup networks. The sensor applies it on its next successful poll.</p>"
-            "<form method=\"post\" action=\"/settings/setup-wifi\">");
+            "<section><h2>Setup Wi-Fi</h2><p class=\"muted\">");
+  page += useBluetooth ? F("This password is for the CYD's setup network.")
+                       : F("The proxy and paired sensor use this password for their setup networks. "
+                           "The sensor applies it on its next successful poll.");
+  page += F("</p><form method=\"post\" action=\"/settings/setup-wifi\">");
   page += field;
   page += F("<label for=\"setupPassword\">Setup Wi-Fi password</label>"
             "<input id=\"setupPassword\" name=\"setupPassword\" type=\"password\" minlength=\"8\" maxlength=\"32\" "
-            "required autocomplete=\"new-password\"><button>Save setup Wi-Fi password</button></form></section>"
-            "<section><h2>Sensor pairing</h2><p class=\"muted\">");
-  page += paired ? F("A sensor is paired. ") : F("No sensor is paired. ");
-  page += escapeHtml(pairingStatus);
-  page += F("</p><p>Enter the same password on both boards during the five-minute pairing window.</p>"
-            "<form method=\"post\" action=\"/settings/radio\">");
-  page += field;
-  page += F("<label for=\"radioPassword\">Pairing password</label>"
-            "<input id=\"radioPassword\" name=\"radioPassword\" type=\"password\" pattern=\"[ -~]{6,64}\" "
-            "minlength=\"6\" maxlength=\"64\" required autocomplete=\"new-password\" "
-            "title=\"6 to 64 printable characters\">"
-            "<button id=\"generate-radio\" type=\"button\">Generate password</button> "
-            "<button>Start pairing</button></form></section>"
-            "<section><h2>Sampling</h2><p class=\"muted\">The sensor applies the new interval "
-            "after its next acknowledged reading.</p><form method=\"post\" action=\"/settings/sampling\">");
+            "required autocomplete=\"new-password\"><button>Save setup Wi-Fi password</button></form></section>");
+  if (useBluetooth) {
+    page += bluetooth;
+    page += F("<section><h2>History interval</h2><p class=\"muted\">Choose how often the CYD saves the latest reading. "
+              "The monitor broadcasts on its own schedule.</p>");
+  } else {
+    page += F("<section><h2>Sensor pairing</h2><p class=\"muted\">");
+    page += paired ? F("A sensor is paired. ") : F("No sensor is paired. ");
+    page += escapeHtml(pairingStatus);
+    page += F("</p><p>Enter the same password on both boards during the five-minute pairing window.</p>"
+              "<form method=\"post\" action=\"/settings/radio\">");
+    page += field;
+    page += F("<label for=\"radioPassword\">Pairing password</label>"
+              "<input id=\"radioPassword\" name=\"radioPassword\" type=\"password\" pattern=\"[ -~]{6,64}\" "
+              "minlength=\"6\" maxlength=\"64\" required autocomplete=\"new-password\" "
+              "title=\"6 to 64 printable characters\">"
+              "<button id=\"generate-radio\" type=\"button\">Generate password</button> "
+              "<button>Start pairing</button></form></section>"
+              "<section><h2>Sampling</h2><p class=\"muted\">The sensor applies the new interval "
+              "after its next acknowledged reading.</p>");
+  }
+  page += F("<form method=\"post\" action=\"/settings/sampling\">");
   page += field;
   page += F("<label for=\"interval\">Interval (seconds)</label><input id=\"interval\" name=\"interval\" "
             "type=\"number\" min=\"10\" max=\"3600\" required value=\"");
@@ -336,8 +531,9 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
   if (offlineAlert) {
     page += F(" checked");
   }
-  page += F("> Alert after three sampling intervals without readings</label>"
-            "<button>Save Pushover</button></form>"
+  page += useBluetooth ? F("> Alert after five minutes without a Bluetooth temperature</label>")
+                       : F("> Alert after three sampling intervals without readings</label>");
+  page += F("<button>Save Pushover</button></form>"
             "<form method=\"post\" action=\"/settings/test\">");
   page += field;
   page += F("<button>Send test notification</button></form><p role=\"status\">");
@@ -351,13 +547,13 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
             "document.getElementById('show-push').onchange = e => {"
             "  for (const id of ['token', 'user']) document.getElementById(id).type = e.target.checked ? 'text' : 'password';"
             "};"
-            "document.getElementById('generate-radio').onclick = () => {"
+            "document.getElementById('generate-radio')?.addEventListener('click', () => {"
             "  const field = document.getElementById('radioPassword');"
             "  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';"
             "  const bytes = crypto.getRandomValues(new Uint8Array(6));"
             "  field.value = Array.from(bytes, b => alphabet[b % alphabet.length]).join('');"
             "  field.type = 'text'; field.select();"
-            "};"
+            "});"
             "</script></body></html>");
   return page;
 }

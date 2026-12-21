@@ -1,6 +1,7 @@
 #include "History.h"
 
 #include <LittleFS.h>
+#include <errno.h>
 #include <esp_partition.h>
 #include <unistd.h>
 
@@ -10,7 +11,13 @@ constexpr char Label[] = "ghhistory";
 constexpr char MountPath[] = "/littlefs";
 constexpr char Older[] = "/previous.bin";
 constexpr char Active[] = "/current.bin";
+constexpr char OlderFile[] = "/littlefs/previous.bin";
 constexpr char ActiveFile[] = "/littlefs/current.bin";
+constexpr char ClearMarker[] = "/clear.pending";
+
+bool removeIfPresent(const char* path) {
+  return unlink(path) == 0 || errno == ENOENT;
+}
 
 bool partitionIsBlank() {
   const esp_partition_t* partition = esp_partition_find_first(
@@ -48,10 +55,14 @@ bool History::begin() {
     return false;
   }
 
+  mounted_ = true;
+  if (LittleFS.exists(ClearMarker)) {
+    return clear();
+  }
   size_t olderRecords = 0;
-  mounted_ = load(Older, olderRecords) && load(Active, activeRecords_);
-  writable_ = mounted_;
-  return mounted_;
+  ready_ = load(Older, olderRecords) && load(Active, activeRecords_);
+  writable_ = ready_;
+  return ready_;
 }
 
 bool History::load(const char* path, size_t& records) {
@@ -78,7 +89,7 @@ bool History::load(const char* path, size_t& records) {
 }
 
 bool History::append(const Reading& reading) {
-  if (!mounted_) {
+  if (!mounted_ || (!ready_ && (!LittleFS.exists(ClearMarker) || !clear()))) {
     return false;
   }
   writable_ = false;
@@ -103,6 +114,33 @@ bool History::append(const Reading& reading) {
     writable_ = true;
   }
   return writable_;
+}
+
+bool History::clear() {
+  if (!mounted_) {
+    return false;
+  }
+  if (!LittleFS.exists(ClearMarker)) {
+    File marker = LittleFS.open(ClearMarker, FILE_WRITE);
+    if (!marker) {
+      return false;
+    }
+    // Keep an on-flash marker until both history files have been removed.
+    marker.close();
+    if (!LittleFS.exists(ClearMarker)) {
+      return false;
+    }
+  }
+
+  ready_ = false;
+  writable_ = false;
+  first_ = count_ = activeRecords_ = 0;
+  if (!removeIfPresent(OlderFile) || !removeIfPresent(ActiveFile) || !LittleFS.remove(ClearMarker)) {
+    return false;
+  }
+  ready_ = true;
+  writable_ = true;
+  return true;
 }
 
 void History::cache(const Reading& reading) {
