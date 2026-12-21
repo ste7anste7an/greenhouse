@@ -38,11 +38,18 @@ bool readHex(const char* text, uint8_t* bytes, size_t count) {
   return true;
 }
 
+bool hasSensitiveSerialArguments(const char* line) {
+  line += strspn(line, " ");
+  return strncmp(line, "CODE ", 5) == 0 || strncmp(line, "PASSWORD ", 9) == 0 ||
+         strncmp(line, "APKEY ", 6) == 0 || strncmp(line, "APSETUP ", 8) == 0 ||
+         strncmp(line, "PAIR ", 5) == 0;
+}
+
 }  // namespace
 
 void RadioSettings::begin(const char* role, const char* partition) {
   esp_read_mac(localMac_, ESP_MAC_WIFI_STA);
-  Serial.printf("%s STA MAC %02X:%02X:%02X:%02X:%02X:%02X\n", role, localMac_[0], localMac_[1],
+  Serial.printf("%s STA MAC %02X:%02X:%02X:%02X:%02X:%02X\r\n", role, localMac_[0], localMac_[1],
                 localMac_[2], localMac_[3], localMac_[4], localMac_[5]);
   stored_ = storage_.begin("ghradio", false, partition);
   if (stored_) {
@@ -233,7 +240,7 @@ bool RadioSettings::command() {
     return false;
   }
   if (strcmp(op, "STATUS") == 0) {
-    Serial.printf("Radio configured: %s, interval: %u s\n", paired_ ? "yes" : "no", interval_);
+    Serial.printf("Radio configured: %s, interval: %u s\r\n", paired_ ? "yes" : "no", interval_);
     return false;
   }
   if (strcmp(op, "INTERVAL") == 0) {
@@ -296,10 +303,20 @@ bool RadioSettings::command() {
   return false;
 }
 
-bool RadioSettings::pollSerial(bool (*handleCommand)(const char*)) {
+bool RadioSettings::pollSerial(bool (*handleCommand)(const char*), bool echo) {
   while (Serial.available()) {
     const int ch = Serial.read();
+    if (echo) {
+      const bool followsCarriageReturn = serialCarriageReturn_;
+      serialCarriageReturn_ = ch == '\r';
+      if (ch == '\n' && followsCarriageReturn) {
+        continue;
+      }
+    }
     if (ch == '\r' || ch == '\n') {
+      if (echo) {
+        Serial.println();
+      }
       line_[used_] = '\0';
       const bool changed = !overflow_ && (!handleCommand || !handleCommand(line_)) && command();
       mbedtls_platform_zeroize(line_, sizeof(line_));
@@ -308,8 +325,17 @@ bool RadioSettings::pollSerial(bool (*handleCommand)(const char*)) {
       if (changed) {
         return true;
       }
+    } else if (echo && (ch == '\b' || ch == 127)) {
+      if (used_ && !overflow_) {
+        line_[--used_] = '\0';
+        Serial.print("\b \b");
+      }
     } else if (ch >= 32 && ch <= 126 && used_ < sizeof(line_) - 1) {
       line_[used_++] = static_cast<char>(ch);
+      if (echo) {
+        line_[used_] = '\0';
+        Serial.write(ch != ' ' && hasSensitiveSerialArguments(line_) ? '*' : ch);
+      }
     } else {
       overflow_ = true;
     }

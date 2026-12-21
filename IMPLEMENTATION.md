@@ -69,7 +69,7 @@ The adapter receives Zigbee APS indications and decodes ZCL attribute reports an
 
 The browser polls live values independently of flash logging. The gateway waits briefly for related frames and saves a changed snapshot at most once per configured history interval. The FireBeetle's 28-byte history record includes humidity in hundredths of % RH and pressure in tenths of hPa. The browser displays the last report time and the link quality indicator from the incoming Zigbee frame.
 
-The FireBeetle routes its USB commands through the shared serial line reader. `ZIGBEE PAIR` and `ZIGBEE OFFLINE` stop the setup hotspot and Wi-Fi station, then start the coordinator if needed. The Arduino loop opens a pending pairing window when the Zigbee task reports that it is ready. `ZIGBEE ONLINE` restarts Wi-Fi using the application settings. Diagnostic traces log frame headers and attribute IDs over USB.
+The FireBeetle routes its USB commands through the shared serial line reader with input echo enabled. It masks arguments to commands that accept credentials and handles CR, LF, and CRLF as line endings. `ZIGBEE PAIR` and `ZIGBEE OFFLINE` stop the setup hotspot and Wi-Fi station, then start the coordinator if needed. The Arduino loop opens a pending pairing window when the Zigbee task reports that it is ready. `ZIGBEE ONLINE` restarts Wi-Fi using the application settings. Diagnostic traces show the frame header followed by the hex bytes of the Zigbee application payload and also report decoded attribute IDs.
 
 ## Network and provisioning
 

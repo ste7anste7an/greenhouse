@@ -261,10 +261,16 @@ void showStatus(bool paired, bool delivered, const gh::Data& data, uint16_t inte
   display.drawString(line, 12, StatusRows[2]);
 #ifdef GREENHOUSE_SIMULATED_PROBE
   snprintf(line, sizeof(line), "Simulated %.2f C", data.probe / 100.0);
-  display.drawString(line, 12, StatusRows[3]);
+#elif defined(GREENHOUSE_T_DISPLAY_SENSOR)
+  if (gh::validTemperature(data.probe)) {
+    snprintf(line, sizeof(line), "Local %.2f C", data.probe / 100.0);
+  } else {
+    strlcpy(line, "Probe unavailable", sizeof(line));
+  }
 #else
-  display.drawString(gh::validTemperature(data.probe) ? "Probe ready" : "Probe unavailable", 12, StatusRows[3]);
+  strlcpy(line, gh::validTemperature(data.probe) ? "Probe ready" : "Probe unavailable", sizeof(line));
 #endif
+  display.drawString(line, 12, StatusRows[3]);
   display.setTextSize(1);
 #ifdef GREENHOUSE_T_DISPLAY_SENSOR
   snprintf(line, sizeof(line), "Poll interval %u s", interval);

@@ -76,7 +76,7 @@ The CYD opens its setup Wi-Fi when it has no home network or cannot connect. The
 
 The paired TTGO receives the CYD's setup Wi-Fi profile and poll interval in its authenticated replies. To reopen setup, hold **S1 (GPIO35)** for about half a second during TTGO startup. Use **Sensor QR** on the CYD once the sensor has received its shared profile. The TTGO shows its current setup network and IP address during setup.
 
-**Settings → Sampling** controls the poll interval from 10 to 3,600 seconds. The sensor starts with its saved fallback value and applies the CYD's value after an acknowledged reading. In normal operation, tap **S1** for a 10-second status view. The TTGO keeps its scheduled readings active with the screen off and buffers up to 24 samples while the link is down.
+**Settings → Sampling** controls the poll interval from 10 to 3,600 seconds. The sensor starts with its saved fallback value and applies the CYD's value after an acknowledged reading. In normal operation, tap **S1** for a 10-second status view with the latest local probe temperature. The TTGO keeps its scheduled readings active with the screen off and buffers up to 24 samples while the link is down.
 
 ## Bluetooth setup
 
@@ -98,7 +98,7 @@ The FireBeetle starts Zigbee after closing its setup hotspot. Once Zigbee starts
 
 ### Pair and debug over USB
 
-Open the FireBeetle's USB COM port in a serial terminal at **115200 baud** with a newline or CRLF line ending. Send `ZIGBEE PAIR`, then wait for the message that joining is open. Hold the Aqara button until the blue LED flashes, then release it. Use `ZIGBEE STATUS` to check the coordinator and readings. The FireBeetle keeps Wi-Fi off until you send `ZIGBEE ONLINE` or reset it.
+Open the FireBeetle's USB COM port in a serial terminal at **115200 baud** with a CR, LF, or CRLF line ending. Leave local echo off because the FireBeetle echoes your keystrokes. Send `ZIGBEE PAIR`, then wait for the message that joining is open. Hold the Aqara button until the blue LED flashes, then release it. Use `ZIGBEE STATUS` to check the coordinator and readings. The FireBeetle keeps Wi-Fi off until you send `ZIGBEE ONLINE` or reset it.
 
 | USB command | Action |
 | --- | --- |
@@ -106,7 +106,7 @@ Open the FireBeetle's USB COM port in a serial terminal at **115200 baud** with 
 | `ZIGBEE PAIR` | Turn Wi-Fi off, start the coordinator if needed, and open Zigbee joining for two minutes |
 | `ZIGBEE CANCEL` | Close the pairing window |
 | `ZIGBEE STATUS` | Show Wi-Fi state, Zigbee channel, last reset reason, and live readings |
-| `ZIGBEE TRACE ON` / `OFF` | Toggle serial logging for Zigbee frames, attributes, and model requests |
+| `ZIGBEE TRACE ON` / `OFF` | Toggle serial logging for Zigbee frame headers, hex payloads, decoded attributes, and model requests |
 | `ZIGBEE OFFLINE` | Turn Wi-Fi off and run the coordinator |
 | `ZIGBEE ONLINE` | Reconnect using the saved home Wi-Fi settings so the dashboard is available |
 

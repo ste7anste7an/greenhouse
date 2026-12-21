@@ -250,7 +250,7 @@ void startAccessPoint() {
   if (apRunning) {
     setupDns.setTTL(0);
     setupDns.start(53, "*", WiFi.softAPIP());
-    Serial.printf("Setup Wi-Fi: %s, http://%s/\n", apName.c_str(), WiFi.softAPIP().toString().c_str());
+    Serial.printf("Setup Wi-Fi: %s, http://%s/\r\n", apName.c_str(), WiFi.softAPIP().toString().c_str());
   } else {
     Serial.println("Could not start setup Wi-Fi");
   }
@@ -299,7 +299,7 @@ void serviceWifi() {
         MDNS.addService("http", "tcp", 80);
       }
 #endif
-      Serial.printf("Gateway: http://%s/ on Wi-Fi channel %u\n",
+      Serial.printf("Gateway: http://%s/ on Wi-Fi channel %u\r\n",
                     WiFi.localIP().toString().c_str(), currentChannel());
       startRadio();
     }
@@ -1660,11 +1660,11 @@ void serviceZigbeeUsbPairing() {
 }
 
 void printZigbeeUsbStatus() {
-  Serial.printf("Wi-Fi %s, Zigbee channel %u, joining %s\n",
+  Serial.printf("Wi-Fi %s, Zigbee channel %u, joining %s\r\n",
                 zigbeeUsbOffline ? "off" : WiFi.status() == WL_CONNECTED ? "connected" : "disconnected",
                 gh::zigbeeChannel(), gh::zigbeePairingOpen() ? "open" : "closed");
   const esp_reset_reason_t resetReason = esp_reset_reason();
-  Serial.printf("Reset reason %d%s\n", static_cast<int>(resetReason),
+  Serial.printf("Reset reason %d%s\r\n", static_cast<int>(resetReason),
                 resetReason == ESP_RST_BROWNOUT ? " (brownout)" : "");
   char status[ReadingStatusSize];
   formatReadingStatus(status, false);
@@ -1681,7 +1681,7 @@ bool handleZigbeeUsbCommand(const char* line) {
     Serial.println("ZIGBEE PAIR       Turn Wi-Fi off and open joining for two minutes");
     Serial.println("ZIGBEE CANCEL     Close joining");
     Serial.println("ZIGBEE STATUS     Show coordinator and measurement status");
-    Serial.println("ZIGBEE TRACE ON   Log Zigbee frames and attributes");
+    Serial.println("ZIGBEE TRACE ON   Log Zigbee frame payloads in hex and show attributes");
     Serial.println("ZIGBEE TRACE OFF  Stop detailed Zigbee logging");
     Serial.println("ZIGBEE OFFLINE    Turn Wi-Fi off and start the coordinator");
     Serial.println("ZIGBEE ONLINE     Restore Wi-Fi and the dashboard");
@@ -1968,11 +1968,11 @@ void setup() {
     }
   }
   apName = gh::setupNetworkName(gh::validSetupWifi(setupWifi) ? setupWifi.ssid : installationName, gh::SetupTarget::Proxy);
-  Serial.printf("PSRAM: %u bytes\n", ESP.getPsramSize());
+  Serial.printf("PSRAM: %u bytes\r\n", ESP.getPsramSize());
   if (!history.begin()) {
     Serial.println("Could not open history storage");
   } else {
-    Serial.printf("History loaded: %u readings\n", static_cast<unsigned>(history.size()));
+    Serial.printf("History loaded: %u readings\r\n", static_cast<unsigned>(history.size()));
   }
 #ifdef GREENHOUSE_BLE_SENSOR
   gh::followBleThermometer(bleAddress);
@@ -2001,7 +2001,7 @@ void loop() {
   serviceFactoryReset();
 #endif
 #ifdef GREENHOUSE_ZIGBEE_SENSOR
-  const bool serialSettingsChanged = radioSettings.pollSerial(handleZigbeeUsbCommand);
+  const bool serialSettingsChanged = radioSettings.pollSerial(handleZigbeeUsbCommand, true);
 #else
   const bool serialSettingsChanged = radioSettings.pollSerial();
 #endif

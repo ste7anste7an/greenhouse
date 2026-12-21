@@ -229,7 +229,7 @@ void readModel(uint16_t address) {
   request.attr_field = &model;
   const uint8_t transaction = esp_zb_zcl_read_attr_cmd_req(&request);
   if (traceEnabled) {
-    Serial.printf("Zigbee model request to 0x%04x, transaction %u\n", address, transaction);
+    Serial.printf("Zigbee model request to 0x%04x, transaction %u\r\n", address, transaction);
   }
 }
 
@@ -330,7 +330,7 @@ void handleAttribute(const esp_zb_zcl_addr_t& source, uint8_t srcEndpoint, uint8
   const auto type = attribute.data.type;
   const auto* value = static_cast<const uint8_t*>(attribute.data.value);
   if (traceEnabled) {
-    Serial.printf("Zigbee attribute cluster=0x%04x id=0x%04x type=0x%02x bytes=%u\n",
+    Serial.printf("Zigbee attribute cluster=0x%04x id=0x%04x type=0x%02x bytes=%u\r\n",
                   cluster, attribute.id, type, attribute.data.size);
   }
   size_t width = scalarSize(type);
@@ -374,13 +374,39 @@ esp_err_t handleZcl(esp_zb_core_action_callback_id_t action, const void* message
   return ESP_OK;
 }
 
+void printTracePayload(const uint8_t* payload, size_t length) {
+  if (!payload) {
+    return;
+  }
+  constexpr char Prefix[] = "  payload:";
+  constexpr char Hex[] = "0123456789ABCDEF";
+  constexpr size_t BytesPerLine = 48;
+  char line[sizeof(Prefix) - 1 + BytesPerLine * 3 + 2];
+  memcpy(line, Prefix, sizeof(Prefix) - 1);
+  while (length) {
+    const size_t count = min(length, BytesPerLine);
+    char* out = line + sizeof(Prefix) - 1;
+    for (size_t index = 0; index < count; ++index) {
+      const uint8_t byte = *payload++;
+      *out++ = ' ';
+      *out++ = Hex[byte >> 4];
+      *out++ = Hex[byte & 0x0f];
+    }
+    *out++ = '\r';
+    *out++ = '\n';
+    Serial.write(reinterpret_cast<const uint8_t*>(line), out - line);
+    length -= count;
+  }
+}
+
 bool receive(esp_zb_apsde_data_ind_t frame) {
   if (traceEnabled && frame.profile_id == HomeAutomation &&
       (frame.cluster_id == Basic || frame.cluster_id == Temperature || frame.cluster_id == Humidity ||
        frame.cluster_id == Pressure || frame.cluster_id == Power)) {
-    Serial.printf("Zigbee frame from 0x%04x cluster=0x%04x endpoint=%u/%u status=%u security=%u LQI=%d bytes=%lu\n",
+    Serial.printf("Zigbee frame from 0x%04x cluster=0x%04x endpoint=%u/%u status=%u security=%u LQI=%d bytes=%lu\r\n",
                   frame.src_short_addr, frame.cluster_id, frame.src_endpoint, frame.dst_endpoint,
                   frame.status, frame.security_status, frame.lqi, static_cast<unsigned long>(frame.asdu_length));
+    printTracePayload(frame.asdu, frame.asdu_length);
   }
   if (frame.status != 0 || !frame.security_status || frame.profile_id != HomeAutomation ||
       frame.src_endpoint != Endpoint || (frame.dst_endpoint != Endpoint && frame.dst_endpoint != 0xff)) {
@@ -452,14 +478,14 @@ extern "C" void esp_zb_app_signal_handler(esp_zb_app_signal_t* signal) {
       } else {
         networkChannel = esp_zb_get_current_channel();
         state = ZigbeeState::Ready;
-        Serial.printf("Zigbee network restored on channel %u\n", networkChannel.load());
+        Serial.printf("Zigbee network restored on channel %u\r\n", networkChannel.load());
       }
       break;
     case ESP_ZB_BDB_SIGNAL_FORMATION:
       state = signal->esp_err_status == ESP_OK ? ZigbeeState::Ready : ZigbeeState::Failed;
       if (state == ZigbeeState::Ready) {
         networkChannel = esp_zb_get_current_channel();
-        Serial.printf("Zigbee network formed on channel %u\n", networkChannel.load());
+        Serial.printf("Zigbee network formed on channel %u\r\n", networkChannel.load());
       }
       break;
     case ESP_ZB_ZDO_SIGNAL_DEVICE_ANNCE:
@@ -469,7 +495,7 @@ extern "C" void esp_zb_app_signal_handler(esp_zb_app_signal_t* signal) {
         if (device && awaitingModel(device->ieee_addr)) {
           announcedAddress = device->device_short_addr;
           memcpy(announcedIeee, device->ieee_addr, sizeof(announcedIeee));
-          Serial.printf("Zigbee device announced at 0x%04x, reading model\n", announcedAddress);
+          Serial.printf("Zigbee device announced at 0x%04x, reading model\r\n", announcedAddress);
           readModel(announcedAddress);
           if (!deviceAnnounced.exchange(true)) {
             esp_zb_scheduler_alarm(retryModel, 3, 3000);
@@ -480,7 +506,7 @@ extern "C" void esp_zb_app_signal_handler(esp_zb_app_signal_t* signal) {
     case ESP_ZB_NWK_SIGNAL_PERMIT_JOIN_STATUS: {
       const auto* duration = static_cast<const uint8_t*>(esp_zb_app_signal_get_params(signal->p_app_signal));
       if (signal->esp_err_status == ESP_OK && duration) {
-        Serial.printf("Zigbee channel %u allows joining for %u seconds\n",
+        Serial.printf("Zigbee channel %u allows joining for %u seconds\r\n",
                       esp_zb_get_current_channel(), *duration);
       }
       break;
