@@ -4,7 +4,7 @@
 #include <driver/gpio.h>
 #include <driver/ledc.h>
 #include "CydDisplay.h"
-#else
+#elif !defined(GREENHOUSE_ZIGBEE_SENSOR)
 #include <M5Unified.h>
 #endif
 #include <Preferences.h>
@@ -20,25 +20,41 @@
 #include "Greenhouse.h"
 #include "History.h"
 #include "Pages.h"
+#include "RadioSettings.h"
+#if !defined(GREENHOUSE_BLE_SENSOR) && !defined(GREENHOUSE_ZIGBEE_SENSOR)
+#define GREENHOUSE_ESPNOW_SENSOR
 #include "PairingSetup.h"
-#include "Pushover.h"
 #include "SecureRadio.h"
+#endif
+#include "Pushover.h"
 #include "WebLogin.h"
 #ifdef GREENHOUSE_BLE_SENSOR
 #include "BleThermometers.h"
+#elif defined(GREENHOUSE_ZIGBEE_SENSOR)
+#include <ESPmDNS.h>
+#include "ZigbeeThermometer.h"
+#include <esp_mac.h>
+#include <esp_random.h>
+#include <esp_system.h>
+#include <strings.h>
+#endif
+#ifdef GREENHOUSE_DISABLE_BROWNOUT
+#include <esp_private/brownout.h>
 #endif
 
 namespace {
 
 constexpr uint32_t ConnectTimeout = 15000;
 constexpr uint32_t ReconnectDelay = 60000;
-#ifdef GREENHOUSE_BLE_SENSOR
+#ifndef GREENHOUSE_ESPNOW_SENSOR
 constexpr wifi_ps_type_t WifiPowerSave = WIFI_PS_MIN_MODEM;
 #else
 constexpr wifi_ps_type_t WifiPowerSave = WIFI_PS_NONE;
 #endif
 constexpr uint32_t RadioSessionTimeout = 7000;
+#ifndef GREENHOUSE_ZIGBEE_SENSOR
 constexpr char Realm[] = "Greenhouse";
+#endif
 constexpr char CentralEurope[] = "CET-1CEST,M3.5.0,M10.5.0/3";
 
 struct Settings {
@@ -99,7 +115,7 @@ bool resetButtonHeld;
 bool resetWindowClosed;
 uint32_t lastScreenTouch;
 bool screenAwake = true;
-#else
+#elif !defined(GREENHOUSE_ZIGBEE_SENSOR)
 auto& proxyDisplay = M5.Display;
 #endif
 WebServer web(80);
@@ -107,10 +123,10 @@ DNSServer setupDns;
 History history;
 Pushover pushover;
 RadioSettings radioSettings;
-#ifndef GREENHOUSE_BLE_SENSOR
+#ifdef GREENHOUSE_ESPNOW_SENSOR
 SecureRadio radio;
 GatewayPairing pairing;
-#else
+#elif defined(GREENHOUSE_BLE_SENSOR)
 constexpr char BleAddressKey[] = "bleSensor";
 constexpr uint32_t BleReadingTimeout = 5 * 60 * 1000;
 constexpr uint8_t NoBleAddress[6]{};
@@ -119,16 +135,34 @@ uint16_t bleSequence;
 uint32_t lastBleLog;
 bool haveBleLog;
 uint16_t bleHumidity = gh::InvalidHumidity;
+#else
+constexpr char ZigbeeAddressKey[] = "zigbeeSensor";
+constexpr uint32_t ZigbeeLogSettleMs = 2000;
+uint8_t zigbeeAddress[8]{};
+gh::ZigbeeReading zigbeeReading;
+uint32_t lastZigbeeLog;
+uint16_t zigbeeSequence;
+bool haveZigbeeLog;
+bool zigbeeLogPending;
+bool rebootForWifi;
+uint32_t wifiChangedAt;
+bool mdnsRunning;
+bool zigbeeUsbOffline;
+bool zigbeeUsbPairRequested;
+uint32_t zigbeeUsbPairRequestedAt;
+constexpr uint32_t ZigbeeUsbStartupTimeout = 30000;
 #endif
 Settings settings{};
 char installationName[sizeof(gh::SetupWifi::ssid)];
 const gh::SetupWifi& setupWifi = radioSettings.setupWifi();
+#ifndef GREENHOUSE_ZIGBEE_SENSOR
 String webPassword;
+#endif
 String csrf;
 String apName;
 String pushStatus = "No message sent yet.";
 bool settingsStorage;
-#ifndef GREENHOUSE_BLE_SENSOR
+#ifdef GREENHOUSE_ESPNOW_SENSOR
 bool espNowReady;
 bool radioSession;
 bool radioConnected;
@@ -137,8 +171,10 @@ uint16_t activeInterval = gh::Interval;
 int8_t sensorRssi = gh::UnknownRssi;
 #endif
 bool apRunning;
+#ifndef GREENHOUSE_ZIGBEE_SENSOR
 bool qrVisible;
 gh::SetupTarget qrTarget = gh::SetupTarget::Proxy;
+#endif
 bool wasConnected;
 bool connecting;
 bool applyWifi;
@@ -153,12 +189,16 @@ uint32_t gatewaySession;
 uint32_t pushConfigVersion;
 uint32_t lastContact;
 bool heardSensor;
+#ifndef GREENHOUSE_ZIGBEE_SENSOR
 std::atomic<bool> ntpSynchronized{false};
+#endif
 Alarm offline;
 Alarm lowTemperature;
 Alarm highTemperature;
 int16_t lastValidProbe = gh::InvalidTemperature;
+#ifndef GREENHOUSE_ZIGBEE_SENSOR
 int8_t coreRssi = gh::UnknownRssi;
+#endif
 Reading latestLive{};
 bool haveLiveReading;
 
@@ -180,7 +220,7 @@ uint8_t currentChannel() {
 }
 
 void startRadio() {
-#ifndef GREENHOUSE_BLE_SENSOR
+#ifdef GREENHOUSE_ESPNOW_SENSOR
   if (!espNowReady) {
     if (radioSettings.paired()) {
       espNowReady = radio.begin(radioSettings.pairing(), true);
@@ -189,6 +229,10 @@ void startRadio() {
       radio.open();
     }
   }
+#elif defined(GREENHOUSE_ZIGBEE_SENSOR)
+  if (WiFi.status() == WL_CONNECTED && gh::zigbeeState() == gh::ZigbeeState::Idle) {
+    gh::beginZigbee(zigbeeAddress, currentChannel());
+  }
 #endif
 }
 
@@ -196,6 +240,11 @@ void startAccessPoint() {
   if (apRunning) {
     return;
   }
+#ifdef GREENHOUSE_ZIGBEE_SENSOR
+  if (gh::zigbeeState() != gh::ZigbeeState::Idle) {
+    return;
+  }
+#endif
   const char* key = gh::validSetupWifi(setupWifi) ? setupWifi.key : gh::DefaultSetupWifiPassword;
   apRunning = WiFi.softAP(apName.c_str(), key, lastWifiChannel);
   if (apRunning) {
@@ -220,6 +269,14 @@ void connectWifi() {
 }
 
 void serviceWifi() {
+#ifdef GREENHOUSE_ZIGBEE_SENSOR
+  if (zigbeeUsbOffline) {
+    return;
+  }
+  if (rebootForWifi && millis() - wifiChangedAt >= 500) {
+    ESP.restart();
+  }
+#endif
   if (applyWifi) {
     applyWifi = false;
     wasConnected = false;
@@ -237,6 +294,11 @@ void serviceWifi() {
       }
       esp_wifi_set_ps(WifiPowerSave);
       configTzTime(CentralEurope, "europe.pool.ntp.org", "pool.ntp.org", "time.cloudflare.com");
+#ifdef GREENHOUSE_ZIGBEE_SENSOR
+      if (!mdnsRunning && (mdnsRunning = MDNS.begin(installationName))) {
+        MDNS.addService("http", "tcp", 80);
+      }
+#endif
       Serial.printf("Gateway: http://%s/ on Wi-Fi channel %u\n",
                     WiFi.localIP().toString().c_str(), currentChannel());
       startRadio();
@@ -295,7 +357,7 @@ void updateTemperature(int16_t temperature) {
   }
 }
 
-#ifndef GREENHOUSE_BLE_SENSOR
+#ifdef GREENHOUSE_ESPNOW_SENSOR
 void processReading(const gh::Data& data) {
   const uint32_t now = gh::unixTime();
   const int8_t proxyRssi = radio.rssi();
@@ -410,7 +472,7 @@ void serviceRadio() {
   }
 }
 
-#else
+#elif defined(GREENHOUSE_BLE_SENSOR)
 bool bleConfigured() {
   return memcmp(bleAddress, NoBleAddress, sizeof(bleAddress)) != 0;
 }
@@ -447,6 +509,55 @@ void serviceBle() {
     lastBleLog = now;
     if (history.append(latestLive)) {
       ++bleSequence;
+    }
+  }
+}
+#else
+void serviceZigbee() {
+  gh::ZigbeeReading report;
+  if (gh::readZigbee(report)) {
+    if (memcmp(zigbeeAddress, report.ieee, sizeof(zigbeeAddress)) != 0) {
+      if (!settingsStorage || preferences.putBytes(ZigbeeAddressKey, report.ieee, sizeof(report.ieee)) != sizeof(report.ieee)) {
+        Serial.println("Could not save the Aqara sensor address");
+        return;
+      }
+      memcpy(zigbeeAddress, report.ieee, sizeof(zigbeeAddress));
+      gh::acceptZigbeeSensor(zigbeeAddress);
+      heardSensor = false;
+      haveLiveReading = false;
+      zigbeeLogPending = false;
+      updateTemperature(gh::InvalidTemperature);
+      lastContact = millis();
+      Serial.println("Aqara WSDCGQ11LM paired");
+    }
+
+    zigbeeReading = report;
+    if (gh::validTemperature(report.temperature)) {
+      lastContact = report.temperatureAt;
+      heardSensor = true;
+      updateTemperature(report.temperature);
+      latestLive = {gatewaySession, gatewaySession, gh::unixTime(),
+                    static_cast<int32_t>(esp_timer_get_time() / 1000000), zigbeeSequence,
+                    report.temperature, report.batteryMv,
+                    Reading::liveFlags(static_cast<uint8_t>(report.batteryPercent)),
+                    report.humidity == gh::ZigbeeUnknownHumidity ? uint8_t{0} :
+                        static_cast<uint8_t>((report.humidity + 50) / 100 + 1),
+                    report.pressure, report.humidity};
+      zigbeeLogPending = true;
+    }
+  }
+
+  const uint32_t now = millis();
+  offline.active = gh::hasZigbeeSensor(zigbeeAddress) && now - lastContact >= gh::ZigbeeReadingTimeout;
+  haveLiveReading = heardSensor && !offline.active;
+  if (haveLiveReading && zigbeeLogPending && now - zigbeeReading.lastReport >= ZigbeeLogSettleMs &&
+      (!haveZigbeeLog || now - lastZigbeeLog >= radioSettings.interval() * 1000UL)) {
+    haveZigbeeLog = true;
+    lastZigbeeLog = now;
+    latestLive.sequence = zigbeeSequence;
+    if (history.append(latestLive)) {
+      ++zigbeeSequence;
+      zigbeeLogPending = false;
     }
   }
 }
@@ -494,7 +605,7 @@ void queueTemperatureAlarm(PushKind kind, const Alarm& alarm, int16_t limit) {
 
 void servicePushover() {
   const uint32_t now = millis();
-#ifndef GREENHOUSE_BLE_SENSOR
+#ifdef GREENHOUSE_ESPNOW_SENSOR
   if (radioSettings.paired() && now - lastContact >= 3000UL * activeInterval) {
     offline.active = true;
   }
@@ -539,6 +650,8 @@ void servicePushover() {
     queuePush(PushKind::Offline, offline.active,
 #ifdef GREENHOUSE_BLE_SENSOR
               offline.active ? "No greenhouse Bluetooth temperature received in five minutes."
+#elif defined(GREENHOUSE_ZIGBEE_SENSOR)
+              offline.active ? "No greenhouse Zigbee temperature received in three hours."
 #else
               offline.active ? "No greenhouse readings received in three sampling intervals."
 #endif
@@ -555,10 +668,20 @@ bool viaSetupWifi() {
 }
 
 bool authorize(bool post = false) {
+#ifdef GREENHOUSE_ZIGBEE_SENSOR
+  web.sendHeader("Cache-Control", "no-store");
+  if (post && web.arg("csrf") != csrf) {
+    web.send(403, "text/plain", "Open Settings again and retry.");
+    return false;
+  }
+  return true;
+#else
   const char* password = webPassword.isEmpty() ? gh::DefaultSetupLogin : webPassword.c_str();
   return gh::authorizeWeb(web, Realm, password, post ? &csrf : nullptr);
+#endif
 }
 
+#ifndef GREENHOUSE_ZIGBEE_SENSOR
 void saveWebPassword() {
   if (!authorize(true)) {
     return;
@@ -579,6 +702,7 @@ void saveWebPassword() {
   webPassword = useInitialLogin ? String() : password;
   gh::sendPasswordSaved(web, "/settings");
 }
+#endif
 
 bool saveSettings(const Settings& updated) {
   if (!settingsStorage || preferences.putBytes("config", &updated, sizeof(updated)) != sizeof(updated)) {
@@ -646,7 +770,22 @@ void saveWifi() {
     strlcpy(updated.wifiPassword, password.c_str(), sizeof(updated.wifiPassword));
   }
   if (saveSettings(updated)) {
+#ifdef GREENHOUSE_ZIGBEE_SENSOR
+    if (viaSetupWifi() && settings.ssid[0]) {
+      web.send(200, "text/plain", String("Wi-Fi saved. Join your home Wi-Fi and open http://") +
+                                  installationName + ".local/ . If needed, find the FireBeetle IP in your router.");
+    } else {
+      returnToSettings();
+    }
+    // The setup access point and the coordinator run at different stages.
+    if (gh::zigbeeState() != gh::ZigbeeState::Idle) {
+      wifiChangedAt = millis();
+      rebootForWifi = true;
+      return;
+    }
+#else
     returnToSettings();
+#endif
     applyWifi = true;
   }
 }
@@ -796,7 +935,7 @@ void saveSampling() {
   returnToSettings();
 }
 
-#ifndef GREENHOUSE_BLE_SENSOR
+#ifdef GREENHOUSE_ESPNOW_SENSOR
 void useNewPairing() {
   radio.end();
   espNowReady = false;
@@ -825,7 +964,7 @@ void saveRadioPassword() {
   }
   returnToSettings();
 }
-#else
+#elif defined(GREENHOUSE_BLE_SENSOR)
 void formatBleAddress(const uint8_t* address, char (&text)[18]) {
   snprintf(text, sizeof(text), "%02X:%02X:%02X:%02X:%02X:%02X",
            address[0], address[1], address[2], address[3], address[4], address[5]);
@@ -938,6 +1077,17 @@ void saveBluetoothSensor() {
   lastContact = millis();
   returnToSettings();
 }
+#else
+void startZigbeePairing() {
+  if (!authorize(true)) {
+    return;
+  }
+  if (!gh::openZigbeePairing()) {
+    web.send(503, "text/plain", "Zigbee is unavailable. Connect the FireBeetle to home Wi-Fi and retry.");
+    return;
+  }
+  returnToSettings();
+}
 #endif
 
 const char* sensorStatus() {
@@ -946,6 +1096,18 @@ const char* sensorStatus() {
          !bleConfigured() ? "Select Bluetooth sensor" :
          offline.active ? "Bluetooth sensor offline" :
          heardSensor ? "Bluetooth sensor online" : "Waiting for Bluetooth readings";
+#elif defined(GREENHOUSE_ZIGBEE_SENSOR)
+  switch (gh::zigbeeState()) {
+    case gh::ZigbeeState::Idle: return "Connect to home Wi-Fi or start Zigbee over USB";
+    case gh::ZigbeeState::Starting: return "Starting Zigbee coordinator";
+    case gh::ZigbeeState::Failed: return "Zigbee coordinator unavailable";
+    case gh::ZigbeeState::Ready: break;
+  }
+  return gh::zigbeePairingOpen() ? (gh::zigbeeDeviceAnnounced() ? "Zigbee device joined, checking model" :
+                                   "Zigbee pairing is open, waiting for the Aqara") :
+         !gh::hasZigbeeSensor(zigbeeAddress) ? "Pair an Aqara sensor in Settings" :
+         offline.active ? "Aqara sensor offline" :
+         heardSensor ? "Aqara sensor online" : "Paired, waiting for an Aqara temperature report";
 #else
   return !radioSettings.paired() ? "Sensor is unpaired" :
          !espNowReady ? "ESP-NOW unavailable" :
@@ -954,6 +1116,7 @@ const char* sensorStatus() {
 #endif
 }
 
+#ifndef GREENHOUSE_ZIGBEE_SENSOR
 constexpr int HeaderHeight = 50;
 
 #ifdef GREENHOUSE_CYD_PROXY
@@ -1393,7 +1556,13 @@ void serviceDisplay() {
 }
 #endif
 
+#endif  // Display-equipped gateways
+
+#ifdef GREENHOUSE_ZIGBEE_SENSOR
+constexpr size_t ReadingStatusSize = 480;
+#else
 constexpr size_t ReadingStatusSize = 320;
+#endif
 
 void formatReadingStatus(char (&status)[ReadingStatusSize], bool withHistory) {
   char latest[12] = "null";
@@ -1410,20 +1579,156 @@ void formatReadingStatus(char (&status)[ReadingStatusSize], bool withHistory) {
   if (haveLiveReading && batteryPercent >= 0) {
     snprintf(battery, sizeof(battery), "%d", batteryPercent);
   }
-  char bluetooth[72];
-  snprintf(bluetooth, sizeof(bluetooth), ",\"bluetooth\":true,\"humidity\":%s,\"batteryPercent\":%s",
+  char sensorFields[72];
+  snprintf(sensorFields, sizeof(sensorFields), ",\"bluetooth\":true,\"humidity\":%s,\"batteryPercent\":%s",
            humidity, battery);
+#elif defined(GREENHOUSE_ZIGBEE_SENSOR)
+  char sensorFields[168];
+  const bool received = zigbeeReading.lastReport != 0;
+  const uint32_t age = received ? (millis() - zigbeeReading.lastReport) / 1000 : 0;
+  snprintf(sensorFields, sizeof(sensorFields),
+           ",\"zigbee\":true,\"humidity\":%d,\"batteryPercent\":%d,\"pressure\":%u,"
+           "\"reportAge\":%ld,\"lqi\":%d",
+           received && zigbeeReading.humidity != gh::ZigbeeUnknownHumidity ? zigbeeReading.humidity : -1,
+           zigbeeReading.batteryPercent, zigbeeReading.pressure, received ? static_cast<long>(age) : -1L,
+           received ? static_cast<int>(zigbeeReading.lqi) : -1);
 #else
-  const char* bluetooth = "";
+  const char* sensorFields = "";
 #endif
   snprintf(status, sizeof(status),
            "{\"sensor\":\"%s\",\"alarm\":\"%s\",\"storage\":%s,\"clock\":%s,\"latest\":%s,"
            "\"batteryMv\":%u,\"interval\":%u,\"historyVersion\":\"%08lx-%08lx\"%s%s",
            sensorStatus(), temperatureAlarm(), history.writable() ? "true" : "false", gh::unixTime() ? "true" : "false",
-           latest, static_cast<unsigned>(haveLiveReading ? latestLive.batteryMv : 0), radioSettings.interval(),
+           latest, static_cast<unsigned>(
+#ifdef GREENHOUSE_ZIGBEE_SENSOR
+               zigbeeReading.batteryMv
+#else
+               haveLiveReading ? latestLive.batteryMv : 0
+#endif
+           ), radioSettings.interval(),
            static_cast<unsigned long>(gatewaySession), static_cast<unsigned long>(history.revision()),
-           bluetooth, withHistory ? ",\"rows\":[" : "}");
+           sensorFields, withHistory ? ",\"rows\":[" : "}");
 }
+
+#ifdef GREENHOUSE_ZIGBEE_SENSOR
+bool startZigbeeUsbOffline() {
+  uint8_t wifiChannel = 0;
+  if (!zigbeeUsbOffline) {
+    if (WiFi.status() == WL_CONNECTED) {
+      wifiChannel = currentChannel();
+    }
+    if (!WiFi.mode(WIFI_OFF)) {
+      Serial.println("Could not turn off Wi-Fi");
+      return false;
+    }
+    if (apRunning) {
+      setupDns.stop();
+      apRunning = false;
+    }
+    if (mdnsRunning) {
+      MDNS.end();
+      mdnsRunning = false;
+    }
+    zigbeeUsbOffline = true;
+    wasConnected = connecting = applyWifi = rebootForWifi = false;
+    Serial.println("Wi-Fi is off. Type ZIGBEE ONLINE to restore it.");
+  }
+  if (gh::zigbeeState() == gh::ZigbeeState::Idle) {
+    gh::beginZigbee(zigbeeAddress, wifiChannel);
+  }
+  if (gh::zigbeeState() == gh::ZigbeeState::Failed) {
+    Serial.println("Zigbee failed to start. Reset the FireBeetle before retrying.");
+    return false;
+  }
+  return true;
+}
+
+void serviceZigbeeUsbPairing() {
+  if (!zigbeeUsbPairRequested) {
+    return;
+  }
+  if (gh::zigbeeState() == gh::ZigbeeState::Ready) {
+    zigbeeUsbPairRequested = false;
+    Serial.println(gh::openZigbeePairing()
+                       ? "Zigbee joining is open for two minutes. Pair the Aqara now."
+                       : "Could not open Zigbee joining. Try ZIGBEE PAIR again.");
+  } else if (gh::zigbeeState() == gh::ZigbeeState::Failed ||
+             millis() - zigbeeUsbPairRequestedAt >= ZigbeeUsbStartupTimeout) {
+    zigbeeUsbPairRequested = false;
+    Serial.println("The Zigbee coordinator did not become ready. See ZIGBEE STATUS.");
+  }
+}
+
+void printZigbeeUsbStatus() {
+  Serial.printf("Wi-Fi %s, Zigbee channel %u, joining %s\n",
+                zigbeeUsbOffline ? "off" : WiFi.status() == WL_CONNECTED ? "connected" : "disconnected",
+                gh::zigbeeChannel(), gh::zigbeePairingOpen() ? "open" : "closed");
+  const esp_reset_reason_t resetReason = esp_reset_reason();
+  Serial.printf("Reset reason %d%s\n", static_cast<int>(resetReason),
+                resetReason == ESP_RST_BROWNOUT ? " (brownout)" : "");
+  char status[ReadingStatusSize];
+  formatReadingStatus(status, false);
+  Serial.println(status);
+}
+
+bool handleZigbeeUsbCommand(const char* line) {
+  if (strcasecmp(line, "STATUS") == 0) {
+    printZigbeeUsbStatus();
+    return true;
+  }
+  if (strcasecmp(line, "HELP") == 0 || strcasecmp(line, "ZIGBEE") == 0 ||
+      strcasecmp(line, "ZIGBEE HELP") == 0) {
+    Serial.println("ZIGBEE PAIR       Turn Wi-Fi off and open joining for two minutes");
+    Serial.println("ZIGBEE CANCEL     Close joining");
+    Serial.println("ZIGBEE STATUS     Show coordinator and measurement status");
+    Serial.println("ZIGBEE TRACE ON   Log Zigbee frames and attributes");
+    Serial.println("ZIGBEE TRACE OFF  Stop detailed Zigbee logging");
+    Serial.println("ZIGBEE OFFLINE    Turn Wi-Fi off and start the coordinator");
+    Serial.println("ZIGBEE ONLINE     Restore Wi-Fi and the dashboard");
+  } else if (strcasecmp(line, "ZIGBEE STATUS") == 0) {
+    printZigbeeUsbStatus();
+  } else if (strcasecmp(line, "ZIGBEE OFFLINE") == 0) {
+    if (startZigbeeUsbOffline()) {
+      printZigbeeUsbStatus();
+    }
+  } else if (strcasecmp(line, "ZIGBEE PAIR") == 0) {
+    if (startZigbeeUsbOffline()) {
+      zigbeeUsbPairRequested = true;
+      zigbeeUsbPairRequestedAt = millis();
+      serviceZigbeeUsbPairing();
+      if (zigbeeUsbPairRequested) {
+        Serial.println("Starting Zigbee. Wait for the joining message.");
+      }
+    }
+  } else if (strcasecmp(line, "ZIGBEE CANCEL") == 0) {
+    zigbeeUsbPairRequested = false;
+    Serial.println(gh::closeZigbeePairing() ? "Zigbee joining is closed" : "Could not close Zigbee joining");
+  } else if (strcasecmp(line, "ZIGBEE TRACE ON") == 0 || strcasecmp(line, "ZIGBEE TRACE OFF") == 0) {
+    const bool enabled = strcasecmp(line, "ZIGBEE TRACE ON") == 0;
+    gh::setZigbeeTrace(enabled);
+    Serial.println(enabled ? "Zigbee trace is on" : "Zigbee trace is off");
+  } else if (strcasecmp(line, "ZIGBEE ONLINE") == 0) {
+    zigbeeUsbPairRequested = false;
+    if (zigbeeUsbOffline) {
+      zigbeeUsbOffline = false;
+      if (!settings.ssid[0]) {
+        Serial.println("Restarting to open setup Wi-Fi");
+        Serial.flush();
+        ESP.restart();
+      }
+      Serial.println("Connecting to home Wi-Fi");
+      connectWifi();
+    } else {
+      printZigbeeUsbStatus();
+    }
+  } else if (strncasecmp(line, "ZIGBEE ", 7) == 0) {
+    Serial.println("Unknown Zigbee command. Type ZIGBEE HELP.");
+  } else {
+    return false;
+  }
+  return true;
+}
+#endif
 
 void sendReadingStatus() {
   if (!authorize()) {
@@ -1448,8 +1753,13 @@ void sendHistory() {
   chunk.reserve(768);
   for (size_t index = 0; index < history.size() && web.client().connected(); ++index) {
     const Reading& reading = history.at(index);
-    char row[64];
-#ifdef GREENHOUSE_BLE_SENSOR
+    char row[80];
+#ifdef GREENHOUSE_ZIGBEE_SENSOR
+    snprintf(row, sizeof(row), "%s[%lu,%d,%u,%d,%d,%u,%d]", index ? "," : "",
+             static_cast<unsigned long>(readingTime(reading)), reading.probe, reading.batteryMv,
+             static_cast<int>(reading.humidityPlusOne) - 1, reading.batteryPercent(), reading.pressure,
+             reading.humidityHundredths == gh::ZigbeeUnknownHumidity ? -1 : reading.humidityHundredths);
+#elif defined(GREENHOUSE_BLE_SENSOR)
     snprintf(row, sizeof(row), "%s[%lu,%d,%u,%d,%d]", index ? "," : "",
              static_cast<unsigned long>(readingTime(reading)), reading.probe, reading.batteryMv,
              static_cast<int>(reading.humidityPlusOne) - 1, reading.batteryPercent());
@@ -1518,6 +1828,8 @@ void startWeb() {
                             settings.upperAlert, settings.offlineAlert, pushStatus, radioSettings.interval(),
 #ifdef GREENHOUSE_BLE_SENSOR
                             false, "", led, bluetoothSettings()));
+#elif defined(GREENHOUSE_ZIGBEE_SENSOR)
+                            gh::hasZigbeeSensor(zigbeeAddress), sensorStatus(), led));
 #else
                             radioSettings.paired(), pairing.status(), led));
 #endif
@@ -1525,7 +1837,9 @@ void startWeb() {
   });
   web.on("/settings/wifi", HTTP_POST, saveWifi);
   web.on("/settings/setup-wifi", HTTP_POST, saveSetupWifiPassword);
+#ifndef GREENHOUSE_ZIGBEE_SENSOR
   web.on("/settings/password", HTTP_POST, saveWebPassword);
+#endif
   web.on("/settings/pushover", HTTP_POST, savePush);
   web.on("/settings/temperature", HTTP_POST, saveTemperatureLimits);
 #ifdef GREENHOUSE_CYD_PROXY
@@ -1535,6 +1849,8 @@ void startWeb() {
   web.on("/settings/sampling", HTTP_POST, saveSampling);
 #ifdef GREENHOUSE_BLE_SENSOR
   web.on("/settings/bluetooth", HTTP_POST, saveBluetoothSensor);
+#elif defined(GREENHOUSE_ZIGBEE_SENSOR)
+  web.on("/settings/zigbee", HTTP_POST, startZigbeePairing);
 #else
   web.on("/settings/radio", HTTP_POST, saveRadioPassword);
 #endif
@@ -1544,10 +1860,18 @@ void startWeb() {
 }  // namespace
 
 void setup() {
+#ifdef GREENHOUSE_DISABLE_BROWNOUT
+  esp_brownout_disable();
+#endif
   Serial.begin(115200);
+#ifdef GREENHOUSE_DISABLE_BROWNOUT
+  Serial.println("Brownout detection disabled for this test build");
+#endif
   setenv("TZ", CentralEurope, 1);
   tzset();
+#ifndef GREENHOUSE_ZIGBEE_SENSOR
   sntp_set_time_sync_notification_cb([](timeval*) { ntpSynchronized = true; });
+#endif
 #ifdef GREENHOUSE_CYD_PROXY
   beginTemperatureLed();
   startupAt = millis();
@@ -1557,7 +1881,7 @@ void setup() {
   proxyDisplay.beginDisplay();
   lastScreenTouch = millis();
   Serial.printf("CYD display %d x %d, CST820 touch\n", proxyDisplay.width(), proxyDisplay.height());
-#else
+#elif !defined(GREENHOUSE_ZIGBEE_SENSOR)
   auto config = M5.config();
   config.internal_imu = false;
   config.internal_rtc = false;
@@ -1568,7 +1892,9 @@ void setup() {
   M5.Display.setRotation(1);
   M5.Display.setBrightness(72);
 #endif
+#ifndef GREENHOUSE_ZIGBEE_SENSOR
   drawStatusHeader();
+#endif
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
@@ -1586,13 +1912,16 @@ void setup() {
     Serial.println("Could not finish a pending proxy settings reset");
   }
 #endif
-#ifndef GREENHOUSE_BLE_SENSOR
+#ifdef GREENHOUSE_ESPNOW_SENSOR
   activeInterval = radioSettings.interval();
   if (!radioSettings.paired()) {
     Serial.println("ESP-NOW unpaired. Open Sensor pairing in Settings.");
   }
 #endif
   snprintf(installationName, sizeof(installationName), "Greenhouse-%02X%02X%02X", mac[3], mac[4], mac[5]);
+#ifdef GREENHOUSE_ZIGBEE_SENSOR
+  WiFi.setHostname(installationName);
+#endif
   gatewaySession = esp_random();
   csrf = randomHex(16);
 
@@ -1606,11 +1935,18 @@ void setup() {
         settings.upperLimit = max<int16_t>(DefaultUpperLimit, settings.lowerLimit + 100);
       }
     }
+#ifndef GREENHOUSE_ZIGBEE_SENSOR
     webPassword = preferences.getString(gh::WebPasswordKey, "");
+#endif
 #ifdef GREENHOUSE_BLE_SENSOR
     if (preferences.getType(BleAddressKey) == PT_BLOB &&
         preferences.getBytesLength(BleAddressKey) == sizeof(bleAddress)) {
       preferences.getBytes(BleAddressKey, bleAddress, sizeof(bleAddress));
+    }
+#elif defined(GREENHOUSE_ZIGBEE_SENSOR)
+    if (preferences.getType(ZigbeeAddressKey) == PT_BLOB &&
+        preferences.getBytesLength(ZigbeeAddressKey) == sizeof(zigbeeAddress)) {
+      preferences.getBytes(ZigbeeAddressKey, zigbeeAddress, sizeof(zigbeeAddress));
     }
 #endif
 #ifdef GREENHOUSE_CYD_PROXY
@@ -1641,7 +1977,7 @@ void setup() {
 #ifdef GREENHOUSE_BLE_SENSOR
   gh::followBleThermometer(bleAddress);
   gh::startBleScan();
-#else
+#elif defined(GREENHOUSE_ESPNOW_SENSOR)
   for (size_t index = history.size(); index != 0; --index) {
     if (history.at(index - 1).isLive()) {
       latestLive = history.at(index - 1);
@@ -1655,13 +1991,21 @@ void setup() {
   }
   startWeb();
   connectWifi();
+#ifdef GREENHOUSE_ZIGBEE_SENSOR
+  Serial.println("Type ZIGBEE HELP for USB commands");
+#endif
 }
 
 void loop() {
 #ifdef GREENHOUSE_CYD_PROXY
   serviceFactoryReset();
 #endif
-  if (radioSettings.pollSerial()) {
+#ifdef GREENHOUSE_ZIGBEE_SENSOR
+  const bool serialSettingsChanged = radioSettings.pollSerial(handleZigbeeUsbCommand);
+#else
+  const bool serialSettingsChanged = radioSettings.pollSerial();
+#endif
+  if (serialSettingsChanged) {
     Serial.flush();
     ESP.restart();
   }
@@ -1674,6 +2018,7 @@ void loop() {
       apRunning = false;
       startAccessPoint();
     }
+#ifndef GREENHOUSE_ZIGBEE_SENSOR
     if (qrVisible
 #ifdef GREENHOUSE_CYD_PROXY
         && screenAwake
@@ -1681,12 +2026,16 @@ void loop() {
     ) {
       drawSetupQr();
     }
+#endif
   }
   if (apRunning) {
     setupDns.processNextRequest();
   }
 #ifdef GREENHOUSE_BLE_SENSOR
   serviceBle();
+#elif defined(GREENHOUSE_ZIGBEE_SENSOR)
+  serviceZigbee();
+  serviceZigbeeUsbPairing();
 #else
   char code[MaxPairingCodeLength + 1]{};
   if (radioSettings.takePairingCode(code)) {
@@ -1703,7 +2052,7 @@ void loop() {
 #ifdef GREENHOUSE_CYD_PROXY
   serviceTemperatureLed();
   serviceDisplay();
-#else
+#elif !defined(GREENHOUSE_ZIGBEE_SENSOR)
   M5.update();
   if (M5.BtnA.wasPressed() && gh::validSetupWifi(setupWifi)) {
     qrVisible = !qrVisible;

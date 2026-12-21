@@ -10,13 +10,14 @@ This guide describes the firmware in this repository. The two CYD builds share a
 | --- | --- | --- |
 | `cyd-proxy` | ESP-NOW gateway | CYD touchscreen, dual setup QR codes, ESP-NOW RSSI in both directions |
 | `cyd-ble-proxy` | Bluetooth LE gateway | CYD touchscreen, proxy setup QR, Xiaomi monitor discovery and selection |
+| `firebeetle-c6-zigbee-proxy` | Zigbee coordinator and gateway | Headless FireBeetle 2 ESP32-C6, Aqara commissioning and browser dashboard |
 | `ttgo-t-display-sensor` | ESP-NOW sensor | DS18B20, ST7789 display, battery ADC, S1 wake |
 | `ttgo-t-display-test` | ESP-NOW sensor test | The same TTGO transport and display with a constant 22.00 °C test reading |
 | `m5stack-core2` | ESP-NOW gateway | M5Unified display and physical touch buttons for QR navigation |
 | `m5stack-core2-sensor` | ESP-NOW sensor | DS18B20 on Core2 Port A, M5Unified status display |
 | `lms-esp32` | ESP-NOW sensor | DS18B20 on GPIO14 and timed deep sleep |
 
-[platformio.ini](platformio.ini) pins the Espressif32 platform to `7.1.3` and uses the Arduino framework. Its source filters build either `src/gateway` or `src/sensor` together with `src/shared`. The CYD, TTGO, and Core2 hardware variants select their drivers through `GREENHOUSE_CYD_PROXY`, `GREENHOUSE_T_DISPLAY_SENSOR`, and `GREENHOUSE_CORE2_SENSOR`. The Bluetooth environment inherits the CYD target and adds `GREENHOUSE_BLE_SENSOR`. The simulated probe adds `GREENHOUSE_SIMULATED_PROBE`.
+[platformio.ini](platformio.ini) uses the Arduino framework. The CYD, Core2, TTGO, and LMS environments pin the Espressif32 platform to `7.1.3`. The FireBeetle environment pins pioarduino `55.03.38-1` for Arduino 3.3.8 and native Zigbee coordinator support. Its source filter includes the shared settings and web login code, and `GREENHOUSE_ZIGBEE_SENSOR` selects the Zigbee gateway. The Bluetooth environment inherits the CYD target and adds `GREENHOUSE_BLE_SENSOR`. The simulated probe adds `GREENHOUSE_SIMULATED_PROBE`.
 
 | Component | Signal or interface | Pin or implementation |
 | --- | --- | --- |
@@ -41,6 +42,7 @@ The [README](README.md#wire-the-ttgo-probe) covers probe wiring, the pull-up, an
 | [Gateway pages](src/gateway/Pages.cpp) | HTML, CSS, and JavaScript for the settings page and live history dashboard |
 | [CYD display driver](src/gateway/CydDisplay.cpp) | LovyanGFX panel and backlight setup, CST820 touch sampling, and coordinate conversion |
 | [Bluetooth adapter](src/gateway/BleThermometers.cpp) | BLE startup, GAP callbacks, MiBeacon decoding, and discovery cache |
+| [Zigbee adapter](src/gateway/ZigbeeThermometer.cpp) | ESP32-C6 coordinator, timed commissioning, Aqara attribute decoding, and measurement queue |
 | [History](src/gateway/History.cpp) | LittleFS mounting, on-flash records, memory ring, and history clearing |
 | [Pushover worker](src/gateway/Pushover.cpp) | Queued HTTPS requests and delivery results |
 | [Sensor main](src/sensor/main.cpp) | Probe conversion, sampling, radio delivery, retries, sensor display, and sleep |
@@ -57,6 +59,18 @@ The gateway runs Arduino `setup()` and `loop()`. Setup initializes display and r
 - Web handlers and history updates run in the same Arduino task. The clear request and sampling operation share this execution order.
 - The Pushover worker runs in a separate FreeRTOS task so an HTTPS request can run while the gateway continues serving the display and dashboard.
 
+### FireBeetle Zigbee runtime
+
+The FireBeetle closes its setup access point before starting an ESP Zigbee SDK coordinator on the internal IEEE 802.15.4 radio. A new network starts on Zigbee channel 25 if the home Wi-Fi channel is 1–6, or Zigbee channel 11 otherwise. The stack restores the existing network on later boots and holds Zigbee data in `zb_storage` and `zb_fct` on the [FireBeetle partition map](partitions/firebeetle-c6-zigbee.csv). The gateway saves Wi-Fi and application settings in `ghsettings`, serves HTTP over station Wi-Fi, and advertises the same hostname via mDNS.
+
+Joining opens for two minutes when a settings form submits a valid CSRF token to `/settings/zigbee`. The coordinator logs permit-join changes and device announcements. From endpoint 1 it reads the Basic cluster model identifier or accepts it in a report. It retries the model request for a newly announced sensor and buffers readings while identifying it. On `lumi.weather`, the gateway stores the source IEEE address in Preferences and closes joining. Subsequent reports are matched by IEEE address, which remains valid if the sensor changes its Zigbee short address.
+
+The adapter receives Zigbee APS indications and decodes ZCL attribute reports and read responses. It recognizes the temperature, humidity, pressure, and power clusters and the Aqara Basic cluster `0xff01` payload. The latter can carry battery millivolts and measurements. The firmware estimates battery percentage from 2,850–3,000 mV when only voltage is reported. The Zigbee task passes a snapshot to the Arduino loop through a one-entry FreeRTOS queue. Flash writes, web requests, and temperature threshold updates run in the Arduino loop. [WSDCGQ11LM reports](https://github.com/Frans-Willem/AqaraHub/blob/master/documentation/devices/lumi.weather.md)
+
+The browser polls live values independently of flash logging. The gateway waits briefly for related frames and saves a changed snapshot at most once per configured history interval. The FireBeetle's 28-byte history record includes humidity in hundredths of % RH and pressure in tenths of hPa. The browser displays the last report time and the link quality indicator from the incoming Zigbee frame.
+
+The FireBeetle routes its USB commands through the shared serial line reader. `ZIGBEE PAIR` and `ZIGBEE OFFLINE` stop the setup hotspot and Wi-Fi station, then start the coordinator if needed. The Arduino loop opens a pending pairing window when the Zigbee task reports that it is ready. `ZIGBEE ONLINE` restarts Wi-Fi using the application settings. Diagnostic traces log frame headers and attribute IDs over USB.
+
 ## Network and provisioning
 
 ### CYD Wi-Fi and captive setup
@@ -69,7 +83,7 @@ The setup password defaults to `admin123`. `setupWifiQr()` builds a phone-friend
 
 ### Authentication and forms
 
-The captive landing page provides a link to settings. Configuration, history, and the normal dashboard use the shared Digest authentication helper in [WebLogin.cpp](src/shared/WebLogin.cpp). The username is `admin`, and the default web password is `admin`. The CYD and TTGO save their web passwords independently. The three credentials have different jobs.
+The captive landing page provides a link to settings. The FireBeetle serves configuration, history, and the dashboard directly over its local network. The CYD and TTGO use the shared HTTP Digest helper in [WebLogin.cpp](src/shared/WebLogin.cpp), with username `admin` and default web password `admin`. They save their web passwords independently.
 
 | Credential | Used for | Format |
 | --- | --- | --- |
@@ -77,7 +91,7 @@ The captive landing page provides a link to settings. Configuration, history, an
 | Web password | Signing in to the local dashboard or sensor portal | `admin` for the default, or 8–64 printable characters |
 | Pairing password | Authorizing a new ESP-NOW pairing | 6–64 printable characters |
 
-Web forms also carry a random CSRF token. The gateway generates it at boot. The sensor portal generates one when it starts each portal session. Mutation handlers validate the token after authenticating the request. The browser service listens on local HTTP port 80. The separate Pushover worker uses HTTPS and the ESP-IDF root certificate bundle.
+Web forms carry a random CSRF token. The gateway generates it at boot. The sensor portal generates one when it starts each portal session. Mutation handlers check the token, and the CYD and TTGO also authenticate the request. The browser service listens on local HTTP port 80. The separate Pushover worker uses HTTPS and the ESP-IDF root certificate bundle.
 
 ### TTGO setup window
 
@@ -191,7 +205,7 @@ The CYD's physical reset gesture creates a pending marker, clears both applicati
 
 The battery encoding preserves the original 24-byte layout and leaves existing voltage and humidity fields usable. An older sample can therefore have temperature and humidity with an empty battery percentage. A genuine 0% battery reading is distinct from an unknown battery reading. The BLE gateway writes the percentage from the latest received battery advertisement into new snapshots. The ESP-NOW gateway continues recording TTGO battery voltage.
 
-**Clear history** sends an authenticated POST after a browser confirmation. `History::clear()` creates `/clear.pending`, empties the memory ring, removes both log files, and removes the marker. Startup or a later write can finish an interrupted clear. The live sample and monitoring continue through the clear operation, and subsequent readings are recorded on schedule.
+**Clear history** sends a POST with a CSRF token after a browser confirmation. `History::clear()` creates `/clear.pending`, empties the memory ring, removes both log files, and removes the marker. Startup or a later write can finish an interrupted clear. The live sample and monitoring continue through the clear operation, and subsequent readings are recorded on schedule.
 
 ### Clock and timestamps
 
@@ -210,7 +224,7 @@ The presets calculate a time range relative to the browser clock, or show **All 
 | `GET /` | Setup landing page on the access point, dashboard on home Wi-Fi |
 | `GET /history` | Authenticated dashboard |
 | `GET /api/status` | Authenticated live readings, sensor state, and history version |
-| `GET /api/history` | Authenticated state and readings, streamed in JSON chunks. Includes the clear-history form token in `X-CSRF-Token`. |
+| `GET /api/history` | State and readings streamed in JSON chunks. Includes the clear-history form token in `X-CSRF-Token`. |
 | `GET /settings` | Authenticated configuration forms |
 | `POST /history/clear` | Validates the CSRF token, clears the history, and redirects to `/history` |
 | `POST /settings/wifi`, `/settings/setup-wifi`, `/settings/password` | Home network, setup network password, and web login |

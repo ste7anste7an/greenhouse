@@ -14,7 +14,7 @@ constexpr size_t MaxPairingCodeLength = 64;
 class RadioSettings {
  public:
   void begin(const char* role, const char* partition = nullptr);
-  bool pollSerial();
+  bool pollSerial(bool (*handleCommand)(const char*) = nullptr);
   bool setInterval(uint16_t seconds);
   bool setPassword(const char* hex);
   bool setPairing(const Pairing& pairing);

@@ -1,11 +1,12 @@
 # Greenhouse monitor
 
-A CYD ESP32 serves the greenhouse dashboard, records readings, and sends optional Pushover alerts. Choose one of two firmware builds for the CYD.
+A CYD ESP32 or FireBeetle 2 ESP32-C6 serves the greenhouse dashboard, records readings, and sends optional Pushover alerts.
 
-| Setup | CYD firmware | Sensor | Measurements |
+| Setup | Proxy firmware | Sensor | Measurements |
 | --- | --- | --- | --- |
 | ESP-NOW | `cyd-proxy` | Original TTGO T-Display with a DS18B20 probe | Probe temperature, TTGO battery voltage, and link signal |
 | Bluetooth LE | `cyd-ble-proxy` | Xiaomi Mi Temperature and Humidity Monitor **MJ_HT_V1 (LYWSDCGQ/01ZM)** | Temperature, relative humidity, battery percentage, and Bluetooth signal |
+| Zigbee | `firebeetle-c6-zigbee-proxy` | Aqara **WSDCGQ11LM** | Temperature, relative humidity, pressure, battery, and Zigbee link quality |
 
 The CYD builds share their Wi-Fi settings, web login, interval setting, and history. Reflash the CYD with the desired build to change sensor types. The ESP-NOW pairing and Bluetooth monitor selection are saved separately.
 
@@ -29,6 +30,18 @@ pio run -e ttgo-t-display-sensor -t upload --upload-port COM14
 pio run -e cyd-ble-proxy
 pio run -e cyd-ble-proxy -t upload --upload-port COM13
 ```
+
+**FireBeetle 2 ESP32-C6 v1.0 Zigbee proxy**
+
+```powershell
+pio run -e firebeetle-c6-zigbee-proxy
+pio device list
+pio run -e firebeetle-c6-zigbee-proxy -t upload --upload-port COMxx
+```
+
+Replace `COMxx` with the FireBeetle's port. The first build downloads the ESP32-C6 Arduino toolchain.
+
+For a brownout diagnostic, use `firebeetle-c6-zigbee-brownout-test`. It disables detection when the application starts. Use `firebeetle-c6-zigbee-proxy` to restore the normal firmware after the test.
 
 A plain `pio run` builds the ESP-NOW pair. To test that setup before wiring a DS18B20, upload `ttgo-t-display-test` to the TTGO. It sends a simulated **22.00 °C** and labels it on the sensor display. Use `ttgo-t-display-sensor` for probe readings.
 
@@ -74,9 +87,32 @@ The paired TTGO receives the CYD's setup Wi-Fi profile and poll interval in its 
 
 The Bluetooth build listens for the original monitor's unencrypted MiBeacon broadcasts. The CYD shows Bluetooth RSSI in dBm. If readings stop, move the monitor closer and refresh the Bluetooth list.
 
+## Zigbee setup
+
+1. Power the FireBeetle over USB. The board creates a temporary Wi-Fi network named **Greenhouse-Proxy-XXXXXX**. Join it from your phone's Wi-Fi settings using **admin123**. Open the Wi-Fi sign-in prompt or visit **http://192.168.4.1/**, then select **Open settings**.
+2. Save your 2.4 GHz home Wi-Fi details. Rejoin that Wi-Fi and open the `greenhouse-XXXXXX.local` address shown after saving. You can also find the FireBeetle IP in your router's device list or in the serial log.
+3. Under **Settings → Aqara Zigbee sensor**, choose **Open pairing for two minutes**. Hold the Aqara button for about five seconds until the blue LED flashes, then release it. Give the button a short press if needed to keep the sensor awake while it pairs. [WSDCGQ11LM pairing instructions](https://www.zigbee2mqtt.io/devices/WSDCGQ11LM.html)
+4. Open **History** and check for the latest temperature, humidity, pressure, battery, and report time. These fields populate as the Aqara sends them. The optional Pushover offline alert waits three hours without a temperature report.
+
+The FireBeetle starts Zigbee after closing its setup hotspot. Once Zigbee starts, the proxy keeps receiving readings during a home Wi-Fi outage and retries the connection. If the home Wi-Fi credentials have changed, reset the FireBeetle and wait for its setup hotspot. The Wi-Fi and Zigbee links share one radio, so check that reports keep arriving while the dashboard is open. [ESP32-C6 radio coexistence](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c6/api-guides/coexist.html)
+
+### Pair and debug over USB
+
+Open the FireBeetle's USB COM port in a serial terminal at **115200 baud** with a newline or CRLF line ending. Send `ZIGBEE PAIR`, then wait for the message that joining is open. Hold the Aqara button until the blue LED flashes, then release it. Use `ZIGBEE STATUS` to check the coordinator and readings. The FireBeetle keeps Wi-Fi off until you send `ZIGBEE ONLINE` or reset it.
+
+| USB command | Action |
+| --- | --- |
+| `ZIGBEE HELP` | List commands |
+| `ZIGBEE PAIR` | Turn Wi-Fi off, start the coordinator if needed, and open Zigbee joining for two minutes |
+| `ZIGBEE CANCEL` | Close the pairing window |
+| `ZIGBEE STATUS` | Show Wi-Fi state, Zigbee channel, last reset reason, and live readings |
+| `ZIGBEE TRACE ON` / `OFF` | Toggle serial logging for Zigbee frames, attributes, and model requests |
+| `ZIGBEE OFFLINE` | Turn Wi-Fi off and run the coordinator |
+| `ZIGBEE ONLINE` | Reconnect using the saved home Wi-Fi settings so the dashboard is available |
+
 ## Dashboard, history, and alerts
 
-- **History chart** lets you select **Temperature**, **Humidity** in Bluetooth mode, or **Battery**. Use a preset such as **Last 10 minutes**, **Last hour**, **Last 24 hours**, or **All history**. Drag across the chart or use the zoom buttons. The table follows the selected time range and zoom.
+- **History chart** lets you select **Temperature** or **Battery**, plus **Humidity** for Bluetooth and Zigbee and **Pressure** for Zigbee. Use a preset such as **Last 10 minutes**, **Last hour**, **Last 24 hours**, or **All history**. Drag across the chart or use the zoom buttons. The table follows the selected time range and zoom.
 - The CYD keeps the latest **1,008** history records. At the default 10-minute interval, that is about seven days. The browser checks live readings about every two seconds and reloads the graph and table when history changes. History timestamps use the browser's local time zone and show seconds.
 - Use **Clear history** below **Readings** and confirm to delete all saved readings. New readings resume on the configured schedule.
 - Under **Temperature limits**, the low alarm triggers strictly below its limit and the high alarm strictly above its limit. **Temperature alarm LED** sets whether the CYD flashes, its color, brightness, and period. The default is a 200 ms red pulse at 10% brightness every 10 seconds during an out-of-range reading.

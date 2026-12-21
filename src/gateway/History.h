@@ -12,6 +12,10 @@ struct Reading {
   uint16_t batteryMv;
   uint8_t flags;  // Bit 0 marks a live sample. Bits 1-7 store battery percent plus one when known.
   uint8_t humidityPlusOne;  // 0 for missing or legacy records, otherwise whole % RH plus one
+#ifdef GREENHOUSE_ZIGBEE_SENSOR
+  uint16_t pressure;          // Tenths of hPa, 0 when unknown
+  uint16_t humidityHundredths;  // UINT16_MAX when unknown
+#endif
 
   bool isLive() const { return (flags & 1) != 0; }
 
@@ -25,7 +29,11 @@ struct Reading {
   }
 };
 
+#ifdef GREENHOUSE_ZIGBEE_SENSOR
+static_assert(sizeof(Reading) == 28, "On-flash Zigbee history record changed");
+#else
 static_assert(sizeof(Reading) == 24, "On-flash history record changed");
+#endif
 
 class History {
  public:

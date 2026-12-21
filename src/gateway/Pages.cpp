@@ -28,6 +28,7 @@ const char Head[] PROGMEM = R"HTML(<!doctype html>
   .chart-zoom { display: flex; flex-wrap: wrap; gap: 6px; }
   #chart-plot { position: relative; }
   #chart-selection { position: absolute; top: 14px; bottom: 33px; pointer-events: none; background: #1d785433; border-inline: 1px solid #1d7854; }
+  .reading-table-scroll { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; text-align: left; font-variant-numeric: tabular-nums; }
   th, td { padding: 9px 5px; border-bottom: 1px solid #e0e8df; }
   td:last-child, th:last-child { text-align: right; }
@@ -67,7 +68,9 @@ static const char Dashboard[] PROGMEM = R"HTML(
     <h1>Latest temperature</h1>
     <div id="temperature">—</div>
     <p id="humidity-line" hidden>Relative humidity <span id="humidity">—</span></p>
+    <p id="pressure-line" hidden>Atmospheric pressure <span id="pressure">—</span></p>
     <p class="muted">Sensor battery <span id="battery">—</span></p>
+    <p id="zigbee-link" class="muted" hidden></p>
     <p id="status" class="muted" role="status">Loading readings…</p>
   </section>
   <section>
@@ -78,6 +81,7 @@ static const char Dashboard[] PROGMEM = R"HTML(
         <select id="history-metric">
           <option value="temperature">Temperature (°C)</option>
           <option value="humidity" id="humidity-option" disabled>Humidity (% RH)</option>
+          <option value="pressure" id="pressure-option" hidden disabled>Pressure (hPa)</option>
           <option value="battery" id="battery-option">Battery</option>
         </select>
       </div>
@@ -111,11 +115,12 @@ static const char Dashboard[] PROGMEM = R"HTML(
   <section id="history" hidden>
     <h2>Readings</h2>
     <p id="table-note" class="muted" hidden>No saved readings in this time range.</p>
-    <table id="reading-table">
+    <div class="reading-table-scroll"><table id="reading-table">
       <thead><tr><th scope="col">Local time</th><th scope="col">Temperature</th>
-        <th id="humidity-column" scope="col" hidden>Humidity</th><th scope="col">Battery</th></tr></thead>
+        <th id="humidity-column" scope="col" hidden>Humidity</th>
+        <th id="pressure-column" scope="col" hidden>Pressure</th><th scope="col">Battery</th></tr></thead>
       <tbody id="rows"></tbody>
-    </table>
+    </table></div>
     <div class="controls" id="page-controls">
       <button id="newer" type="button">Newer</button>
       <span id="range"></span>
@@ -147,6 +152,7 @@ static const char Dashboard[] PROGMEM = R"HTML(
   let rows = [];
   let currentPage = 0;
   let showHumidity = false;
+  let showPressure = false;
   let visibleRows = [];
   let zoomedRange = null;
   let chartPlot = null;
@@ -173,7 +179,10 @@ static const char Dashboard[] PROGMEM = R"HTML(
     switch (element('history-metric').value) {
       case 'humidity':
         return {name: 'Humidity', unit: '% RH', digits: 1, step: 1, percent: true,
-                read: row => row[3] >= 0 ? row[3] : null};
+                read: row => row[6] >= 0 ? row[6] / 100 : row[3] >= 0 ? row[3] : null};
+      case 'pressure':
+        return {name: 'Pressure', unit: 'hPa', digits: 1, step: 0.1,
+                read: row => row[5] > 0 ? row[5] / 10 : null};
       case 'battery':
         return showHumidity
           ? {name: 'Battery', unit: '%', digits: 1, step: 1, percent: true,
@@ -242,6 +251,7 @@ static const char Dashboard[] PROGMEM = R"HTML(
     ctx.strokeStyle = '#1d7854';
     ctx.fillStyle = '#1d7854';
     ctx.lineWidth = 2;
+    const maxGap = showPressure ? 3 * 3600 : 3 * sampleInterval;
     let previous = null;
     for (const point of points) {
       if (point[1] === null) {
@@ -251,7 +261,7 @@ static const char Dashboard[] PROGMEM = R"HTML(
       const px = x(point[0]);
       const py = y(point[1]);
       ctx.beginPath();
-      if (previous && point[0] - previous[0] <= 3 * sampleInterval) {
+      if (previous && point[0] - previous[0] <= maxGap) {
         ctx.moveTo(x(previous[0]), y(previous[1]));
         ctx.lineTo(px, py);
         ctx.stroke();
@@ -272,11 +282,16 @@ static const char Dashboard[] PROGMEM = R"HTML(
     const offset = currentPage * pageSize;
     const body = element('rows');
     body.replaceChildren();
-    for (const [timestamp, probe, battery, humidity, batteryPercent] of visibleRows.slice(offset, offset + pageSize)) {
+    for (const [timestamp, probe, battery, humidity, batteryPercent, pressure, preciseHumidity] of
+         visibleRows.slice(offset, offset + pageSize)) {
       const row = body.insertRow();
       row.insertCell().textContent = timestamp ? formatTimestamp(timestamp, localDate) : 'Time unavailable';
       row.insertCell().textContent = formatTemperature(probe);
-      if (showHumidity) row.insertCell().textContent = humidity >= 0 ? humidity + '% RH' : '—';
+      if (showHumidity) {
+        row.insertCell().textContent = preciseHumidity >= 0 ? (preciseHumidity / 100).toFixed(1) + '% RH'
+          : humidity >= 0 ? humidity + '% RH' : '—';
+      }
+      if (showPressure) row.insertCell().textContent = pressure > 0 ? (pressure / 10).toFixed(1) + ' hPa' : '—';
       row.insertCell().textContent = formatBattery(battery, batteryPercent);
     }
     element('range').textContent = (offset + 1) + '–' + Math.min(offset + pageSize, visibleRows.length) + ' of ' + visibleRows.length;
@@ -384,12 +399,26 @@ static const char Dashboard[] PROGMEM = R"HTML(
       const intervalChanged = sampleInterval !== data.interval;
       sampleInterval = data.interval;
       element('temperature').textContent = data.latest === null ? '—' : formatTemperature(data.latest);
-      showHumidity = data.bluetooth === true;
+      showPressure = data.zigbee === true;
+      showHumidity = data.bluetooth === true || showPressure;
       element('humidity-option').disabled = !showHumidity;
+      element('pressure-option').hidden = !showPressure;
+      element('pressure-option').disabled = !showPressure;
       element('battery-option').textContent = showHumidity ? 'Battery (%)' : 'Battery voltage (V)';
       element('humidity-line').hidden = !showHumidity;
       element('humidity-column').hidden = !showHumidity;
-      element('humidity').textContent = data.humidity == null ? '—' : (data.humidity / 100).toFixed(1) + '% RH';
+      element('humidity').textContent = data.humidity >= 0 && data.humidity != null
+        ? (data.humidity / 100).toFixed(1) + '% RH' : '—';
+      element('pressure-line').hidden = !showPressure;
+      element('pressure-column').hidden = !showPressure;
+      element('pressure').textContent = data.pressure > 0 ? (data.pressure / 10).toFixed(1) + ' hPa' : '—';
+      const link = element('zigbee-link');
+      link.hidden = !showPressure || data.reportAge < 0;
+      if (!link.hidden) {
+        const time = Math.floor(Date.now() / 1000) - data.reportAge;
+        link.textContent = 'Last report ' + formatTimestamp(time, localDate)
+          + (data.lqi >= 0 ? ' · Zigbee LQI ' + data.lqi : '');
+      }
       element('battery').textContent = formatBattery(data.batteryMv, data.batteryPercent);
       const status = [data.sensor];
       if (data.alarm) status.push(data.alarm);
@@ -431,6 +460,11 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
   String page;
   page.reserve(temperatureLed ? 7500 + bluetooth.length() : 6500);
   const bool useBluetooth = !bluetooth.isEmpty();
+#ifdef GREENHOUSE_ZIGBEE_SENSOR
+  constexpr bool useZigbee = true;
+#else
+  constexpr bool useZigbee = false;
+#endif
   page += FPSTR(Head);
   page += F("<header><nav><strong>Greenhouse</strong><a href=\"/history\">History</a></nav></header>"
             "<main><h1>Settings</h1><section><h2>Home Wi-Fi</h2>"
@@ -448,7 +482,8 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
   }
   page += F("> Open network</label><button>Save Wi-Fi</button></form></section>"
             "<section><h2>Setup Wi-Fi</h2><p class=\"muted\">");
-  page += useBluetooth ? F("This password is for the CYD's setup network.")
+  page += useZigbee ? F("This password is for the FireBeetle setup network.")
+        : useBluetooth ? F("This password is for the CYD's setup network.")
                        : F("The proxy and paired sensor use this password for their setup networks. "
                            "The sensor applies it on its next successful poll.");
   page += F("</p><form method=\"post\" action=\"/settings/setup-wifi\">");
@@ -456,7 +491,17 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
   page += F("<label for=\"setupPassword\">Setup Wi-Fi password</label>"
             "<input id=\"setupPassword\" name=\"setupPassword\" type=\"password\" minlength=\"8\" maxlength=\"32\" "
             "required autocomplete=\"new-password\"><button>Save setup Wi-Fi password</button></form></section>");
-  if (useBluetooth) {
+  if (useZigbee) {
+    page += F("<section><h2>Aqara Zigbee sensor</h2><p role=\"status\">");
+    page += escapeHtml(pairingStatus);
+    page += F("</p><p>Open pairing, then hold the sensor button for about five seconds until the blue LED flashes. "
+              "Give the button a short press if the sensor falls asleep before pairing finishes.</p>"
+              "<form method=\"post\" action=\"/settings/zigbee\">");
+    page += field;
+    page += F("<button>Open pairing for two minutes</button></form></section>"
+              "<section><h2>History interval</h2><p class=\"muted\">Set the minimum time between saved readings. "
+              "The Aqara sends measurements on its own schedule.</p>");
+  } else if (useBluetooth) {
     page += bluetooth;
     page += F("<section><h2>History interval</h2><p class=\"muted\">Choose how often the CYD saves the latest reading. "
               "The monitor broadcasts on its own schedule.</p>");
@@ -551,18 +596,22 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
   if (offlineAlert) {
     page += F(" checked");
   }
-  page += useBluetooth ? F("> Alert after five minutes without a Bluetooth temperature</label>")
+  page += useZigbee ? F("> Alert after three hours without a Zigbee temperature</label>")
+        : useBluetooth ? F("> Alert after five minutes without a Bluetooth temperature</label>")
                        : F("> Alert after three sampling intervals without readings</label>");
   page += F("<button>Save Pushover</button></form>"
             "<form method=\"post\" action=\"/settings/test\">");
   page += field;
   page += F("<button>Send test notification</button></form><p role=\"status\">");
   page += escapeHtml(pushStatus);
-  page += F("</p><p><a href=\"/settings\">Refresh notification status</a></p></section>"
-            "<section><h2>Login</h2><p>Use 8 to 64 printable characters. Enter <code>admin</code> "
-            "to restore the default web password.</p>");
-  page += gh::passwordForm("/settings/password", csrf);
-  page += F("</section></main>"
+  page += F("</p><p><a href=\"/settings\">Refresh notification status</a></p></section>");
+  if (!useZigbee) {
+    page += F("<section><h2>Login</h2><p>Use 8 to 64 printable characters. Enter <code>admin</code> "
+              "to restore the default web password.</p>");
+    page += gh::passwordForm("/settings/password", csrf);
+    page += F("</section>");
+  }
+  page += F("</main>"
             "<script>"
             "document.getElementById('show-push').onchange = e => {"
             "  for (const id of ['token', 'user']) document.getElementById(id).type = e.target.checked ? 'text' : 'password';"

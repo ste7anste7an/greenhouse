@@ -1,6 +1,9 @@
 #include "RadioSettings.h"
 #include "WebLogin.h"
 
+#if __has_include(<esp_mac.h>)
+#include <esp_mac.h>
+#endif
 #include <mbedtls/platform_util.h>
 
 namespace {
@@ -293,12 +296,12 @@ bool RadioSettings::command() {
   return false;
 }
 
-bool RadioSettings::pollSerial() {
+bool RadioSettings::pollSerial(bool (*handleCommand)(const char*)) {
   while (Serial.available()) {
     const int ch = Serial.read();
     if (ch == '\r' || ch == '\n') {
       line_[used_] = '\0';
-      const bool changed = !overflow_ && command();
+      const bool changed = !overflow_ && (!handleCommand || !handleCommand(line_)) && command();
       mbedtls_platform_zeroize(line_, sizeof(line_));
       used_ = 0;
       overflow_ = false;
