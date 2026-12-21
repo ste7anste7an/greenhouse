@@ -77,7 +77,7 @@ The Bluetooth build listens for the original monitor's unencrypted MiBeacon broa
 ## Dashboard, history, and alerts
 
 - **History chart** lets you select **Temperature**, **Humidity** in Bluetooth mode, or **Battery**. Use a preset such as **Last 10 minutes**, **Last hour**, **Last 24 hours**, or **All history**. Drag across the chart or use the zoom buttons. The table follows the selected time range and zoom.
-- The CYD keeps the latest **1,008** history records. At the default 10-minute interval, that is about seven days. The browser refreshes every 30 seconds. History timestamps use the browser's local time zone and show seconds.
+- The CYD keeps the latest **1,008** history records. At the default 10-minute interval, that is about seven days. The browser checks live readings about every two seconds and reloads the graph and table when history changes. History timestamps use the browser's local time zone and show seconds.
 - Use **Clear history** below **Readings** and confirm to delete all saved readings. New readings resume on the configured schedule.
 - Under **Temperature limits**, the low alarm triggers strictly below its limit and the high alarm strictly above its limit. **Temperature alarm LED** sets whether the CYD flashes, its color, brightness, and period. The default is a 200 ms red pulse at 10% brightness every 10 seconds during an out-of-range reading.
 - Under **Pushover**, enter the application token and user or group key. Use **Send test notification** after the CYD's clock synchronizes. The optional offline alert waits three times the last acknowledged poll interval in ESP-NOW mode or five minutes without a fresh temperature in Bluetooth mode. [Pushover Message API](https://pushover.net/api)

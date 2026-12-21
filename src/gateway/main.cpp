@@ -1393,18 +1393,13 @@ void serviceDisplay() {
 }
 #endif
 
-void sendHistory() {
-  if (!authorize()) {
-    return;
-  }
-  web.sendHeader("X-CSRF-Token", csrf);
-  web.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  web.send(200, "application/json", "");
+constexpr size_t ReadingStatusSize = 320;
+
+void formatReadingStatus(char (&status)[ReadingStatusSize], bool withHistory) {
   char latest[12] = "null";
   if (haveLiveReading) {
     snprintf(latest, sizeof(latest), "%d", latestLive.probe);
   }
-  char start[320];
 #ifdef GREENHOUSE_BLE_SENSOR
   char humidity[8] = "null";
   char battery[8] = "null";
@@ -1415,19 +1410,40 @@ void sendHistory() {
   if (haveLiveReading && batteryPercent >= 0) {
     snprintf(battery, sizeof(battery), "%d", batteryPercent);
   }
-  snprintf(start, sizeof(start),
-           "{\"sensor\":\"%s\",\"alarm\":\"%s\",\"storage\":%s,\"clock\":%s,\"latest\":%s,"
-           "\"batteryMv\":0,\"interval\":%u,\"bluetooth\":true,\"humidity\":%s,\"batteryPercent\":%s,\"rows\":[",
-           sensorStatus(), temperatureAlarm(), history.writable() ? "true" : "false", gh::unixTime() ? "true" : "false",
-           latest, radioSettings.interval(), humidity, battery);
+  char bluetooth[72];
+  snprintf(bluetooth, sizeof(bluetooth), ",\"bluetooth\":true,\"humidity\":%s,\"batteryPercent\":%s",
+           humidity, battery);
 #else
-  snprintf(start, sizeof(start),
-           "{\"sensor\":\"%s\",\"alarm\":\"%s\",\"storage\":%s,\"clock\":%s,\"latest\":%s,"
-           "\"batteryMv\":%u,\"interval\":%u,\"rows\":[",
-           sensorStatus(), temperatureAlarm(), history.writable() ? "true" : "false", gh::unixTime() ? "true" : "false",
-           latest, static_cast<unsigned>(haveLiveReading ? latestLive.batteryMv : 0), radioSettings.interval());
+  const char* bluetooth = "";
 #endif
-  web.sendContent(start);
+  snprintf(status, sizeof(status),
+           "{\"sensor\":\"%s\",\"alarm\":\"%s\",\"storage\":%s,\"clock\":%s,\"latest\":%s,"
+           "\"batteryMv\":%u,\"interval\":%u,\"historyVersion\":\"%08lx-%08lx\"%s%s",
+           sensorStatus(), temperatureAlarm(), history.writable() ? "true" : "false", gh::unixTime() ? "true" : "false",
+           latest, static_cast<unsigned>(haveLiveReading ? latestLive.batteryMv : 0), radioSettings.interval(),
+           static_cast<unsigned long>(gatewaySession), static_cast<unsigned long>(history.revision()),
+           bluetooth, withHistory ? ",\"rows\":[" : "}");
+}
+
+void sendReadingStatus() {
+  if (!authorize()) {
+    return;
+  }
+  char status[ReadingStatusSize];
+  formatReadingStatus(status, false);
+  web.send(200, "application/json", status);
+}
+
+void sendHistory() {
+  if (!authorize()) {
+    return;
+  }
+  char status[ReadingStatusSize];
+  formatReadingStatus(status, true);
+  web.sendHeader("X-CSRF-Token", csrf);
+  web.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  web.send(200, "application/json", "");
+  web.sendContent(status);
   String chunk;
   chunk.reserve(768);
   for (size_t index = 0; index < history.size() && web.client().connected(); ++index) {
@@ -1486,6 +1502,7 @@ void startWeb() {
       web.send(404, "text/plain", "Page not found.");
     }
   });
+  web.on("/api/status", HTTP_GET, sendReadingStatus);
   web.on("/api/history", HTTP_GET, sendHistory);
   web.on("/history/clear", HTTP_POST, clearHistory);
   web.on("/settings", HTTP_GET, [] {

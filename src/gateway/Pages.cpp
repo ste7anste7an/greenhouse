@@ -151,6 +151,7 @@ static const char Dashboard[] PROGMEM = R"HTML(
   let zoomedRange = null;
   let chartPlot = null;
   let drag = null;
+  let loadedHistoryVersion = null;
 
   function selectedRange() {
     const seconds = Number(element('history-period').value);
@@ -355,14 +356,32 @@ static const char Dashboard[] PROGMEM = R"HTML(
     }
   };
 
+  async function requestReadings(path) {
+    const response = await fetch(path, {cache: 'no-store'});
+    if (!response.ok) throw new Error('Readings request failed');
+    return response;
+  }
+
+  const historyVersion = data => data.historyVersion + ':' + data.clock;
+
   async function refresh() {
     try {
-      const response = await fetch('/api/history', {cache: 'no-store'});
-      if (!response.ok) throw new Error('History request failed');
-      const data = await response.json();
-      const historyToken = response.headers.get('X-CSRF-Token');
-      element('history-csrf').value = historyToken || '';
-      element('clear-history-button').disabled = !historyToken;
+      const needsInitialHistory = loadedHistoryVersion === null;
+      let response = await requestReadings(needsInitialHistory ? '/api/history' : '/api/status');
+      let data = await response.json();
+      const historyChanged = historyVersion(data) !== loadedHistoryVersion;
+      if (historyChanged) {
+        if (!needsInitialHistory) {
+          response = await requestReadings('/api/history');
+          data = await response.json();
+        }
+        const historyToken = response.headers.get('X-CSRF-Token');
+        element('history-csrf').value = historyToken || '';
+        element('clear-history-button').disabled = !historyToken;
+        rows = data.rows.reverse().sort((a, b) => b[0] - a[0]);
+        loadedHistoryVersion = historyVersion(data);
+      }
+      const intervalChanged = sampleInterval !== data.interval;
       sampleInterval = data.interval;
       element('temperature').textContent = data.latest === null ? '—' : formatTemperature(data.latest);
       showHumidity = data.bluetooth === true;
@@ -377,10 +396,12 @@ static const char Dashboard[] PROGMEM = R"HTML(
       if (!data.storage) status.push('History storage unavailable');
       if (!data.clock) status.push('Waiting for network time');
       element('status').textContent = status.join(' · ');
-      rows = data.rows.reverse().sort((a, b) => b[0] - a[0]);
-      renderHistory();
+      const rollingTimeRange = !zoomedRange && Number(element('history-period').value) > 0;
+      if (historyChanged || intervalChanged || rollingTimeRange) renderHistory();
     } catch (error) {
       element('status').textContent = 'Could not load readings. Retrying…';
+    } finally {
+      setTimeout(refresh, 2000);
     }
   }
 
@@ -397,7 +418,6 @@ static const char Dashboard[] PROGMEM = R"HTML(
   element('zoom-out').onclick = () => zoomBy(2);
   window.addEventListener('resize', renderHistory);
   refresh();
-  setInterval(refresh, 30000);
 </script></body></html>
 )HTML";
 

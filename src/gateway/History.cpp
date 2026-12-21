@@ -134,6 +134,9 @@ bool History::clear() {
 
   ready_ = false;
   writable_ = false;
+  if (count_ != 0) {
+    ++revision_;
+  }
   first_ = count_ = activeRecords_ = 0;
   if (!removeIfPresent(OlderFile) || !removeIfPresent(ActiveFile) || !LittleFS.remove(ClearMarker)) {
     return false;
@@ -144,6 +147,7 @@ bool History::clear() {
 }
 
 void History::cache(const Reading& reading) {
+  ++revision_;
   if (count_ == Capacity) {
     readings_[first_] = reading;
     first_ = (first_ + 1) % Capacity;

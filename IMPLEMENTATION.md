@@ -201,7 +201,7 @@ While time is unset, readings are stored with uptime. If the gateway obtains a v
 
 ## Browser dashboard and web routes
 
-The gateway streams an embedded dashboard from [Pages.cpp](src/gateway/Pages.cpp), including the stylesheet and JavaScript. The browser polls `/api/history` every 30 seconds. **Temperature**, **Humidity**, and **Battery** use a shared canvas renderer with the active measurement's units. The ESP-NOW dashboard offers battery voltage. On the Bluetooth dashboard, the battery plot uses percentage and the table can still display older TTGO voltage entries.
+The gateway streams an embedded dashboard from [Pages.cpp](src/gateway/Pages.cpp), including the stylesheet and JavaScript. The browser loads `/api/history` once, then checks the smaller `/api/status` response about every two seconds. Live readings update on each check. It fetches history again when the gateway restarts, saved readings change, or the clock becomes available to resolve earlier timestamps. **Temperature**, **Humidity**, and **Battery** use a shared canvas renderer with the active measurement's units. The ESP-NOW dashboard offers battery voltage. On the Bluetooth dashboard, the battery plot uses percentage and the table can still display older TTGO voltage entries.
 
 The presets calculate a time range relative to the browser clock, or show **All history**. Dragging across the plot or using the zoom buttons selects a narrower absolute time window. The table follows the time selection and zoom. The selected zoom is retained during automatic refresh. The renderer breaks a line across missing values and sampling gaps exceeding three configured intervals. The **Clear history** button applies to all stored readings regardless of the current time selection.
 
@@ -209,6 +209,7 @@ The presets calculate a time range relative to the browser clock, or show **All 
 | --- | --- |
 | `GET /` | Setup landing page on the access point, dashboard on home Wi-Fi |
 | `GET /history` | Authenticated dashboard |
+| `GET /api/status` | Authenticated live readings, sensor state, and history version |
 | `GET /api/history` | Authenticated state and readings, streamed in JSON chunks. Includes the clear-history form token in `X-CSRF-Token`. |
 | `GET /settings` | Authenticated configuration forms |
 | `POST /history/clear` | Validates the CSRF token, clears the history, and redirects to `/history` |
@@ -222,7 +223,7 @@ The sensor setup portal has its own `GET /`, `GET /settings`, `POST /save`, and 
 
 ### History API schema
 
-Both builds return `sensor`, `alarm`, `storage`, `clock`, `latest`, `batteryMv`, `interval`, and `rows`. The Bluetooth build also returns `bluetooth: true`, `humidity` in hundredths of % RH, and `batteryPercent`. The latest values use `null` when unavailable, with the probe error sentinel and zero voltage as applicable.
+Both endpoints return `sensor`, `alarm`, `storage`, `clock`, `latest`, `batteryMv`, `interval`, and `historyVersion`. The history endpoint adds `rows`. `historyVersion` combines the gateway boot identifier with an in-memory revision that changes when records are added or cleared. The Bluetooth build also returns `bluetooth: true`, `humidity` in hundredths of % RH, and `batteryPercent`. The latest values use `null` when unavailable, with the probe error sentinel and zero voltage as applicable.
 
 ```text
 ESP-NOW row   [unix_seconds, temperature_c_x100, battery_mv]

@@ -35,6 +35,7 @@ class History {
   const Reading& at(size_t index) const;
   const Reading* find(uint32_t nodeSession, uint16_t sequence) const;
   size_t size() const { return count_; }
+  uint32_t revision() const { return revision_; }
   bool writable() const { return writable_; }
 
  private:
@@ -46,6 +47,7 @@ class History {
   size_t first_ = 0;
   size_t count_ = 0;
   size_t activeRecords_ = 0;
+  uint32_t revision_ = 0;
   bool mounted_ = false;
   bool ready_ = false;
   bool writable_ = false;
