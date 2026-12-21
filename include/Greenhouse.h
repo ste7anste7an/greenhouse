@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include "SetupWifi.h"
 
 namespace gh {
 
@@ -14,8 +15,11 @@ constexpr uint8_t LastChannel = 13;
 constexpr uint8_t DefaultChannel = 1;
 constexpr int16_t InvalidTemperature = INT16_MIN;
 constexpr uint8_t ProbeOk = 1 << 0;
+constexpr uint8_t RequestSetupWifi = 1 << 1;
 constexpr uint8_t ColdBoot = 1 << 2;
 constexpr uint8_t MoreBacklog = 1 << 3;
+// Append one signed RSSI byte after the ACK and any setup Wi-Fi profile.
+constexpr uint8_t RequestProxyRssi = 1 << 4;
 constexpr uint8_t DataType = 1;
 constexpr uint8_t AckType = 2;
 constexpr uint8_t SignalType = 3;
@@ -47,12 +51,18 @@ struct __attribute__((packed)) Ack {
   uint32_t unixTime;
 };
 
+struct __attribute__((packed)) AckWithSetupWifi {
+  Ack ack;
+  SetupWifi setup;
+};
+
 struct __attribute__((packed)) LinkSignal {
   Header header;
   int8_t sensorRssi;
 };
 
 static_assert(sizeof(Data) == 20 && sizeof(Ack) == 18 && sizeof(LinkSignal) == 12, "ESP-NOW packet layout changed");
+static_assert(sizeof(AckWithSetupWifi) == 69, "Setup Wi-Fi packet layout changed");
 
 inline bool validHeader(const Header& header, uint8_t type) {
   return header.magic == Magic && header.version == Version &&

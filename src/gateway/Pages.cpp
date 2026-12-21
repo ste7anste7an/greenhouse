@@ -31,6 +31,7 @@ const char Head[] PROGMEM = R"HTML(<!doctype html>
   button:disabled { background: #dce5db; color: #4a6053; cursor: default; }
   label { display: block; margin: 12px 0 6px; }
   input:not([type=checkbox]) { display: block; width: min(100%, 400px); padding: 9px; border: 1px solid #aebfb2; border-radius: 6px; font: inherit; }
+  input[type=color] { width: 5rem; height: 2.5rem; padding: 4px; }
   form button { margin-top: 12px; }
   [hidden] { display: none; }
 </style></head><body>
@@ -59,6 +60,7 @@ static const char Dashboard[] PROGMEM = R"HTML(
   <section aria-label="Latest reading">
     <h1>Latest temperature</h1>
     <div id="temperature">—</div>
+    <p class="muted">Sensor battery <span id="battery">—</span></p>
     <p id="status" class="muted" role="status">Loading readings…</p>
   </section>
   <section>
@@ -83,6 +85,7 @@ static const char Dashboard[] PROGMEM = R"HTML(
   const element = id => document.getElementById(id);
   const invalid = -32768;
   const formatTemperature = value => value === invalid ? 'Probe unavailable' : (value / 100).toFixed(2) + ' °C';
+  const formatBattery = millivolts => millivolts ? (millivolts / 1000).toFixed(2) + ' V' : '—';
   const localDate = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium'});
   const tickDate = new Intl.DateTimeFormat(undefined, {month: 'short', day: 'numeric'});
   const localClock = new Intl.DateTimeFormat('en-GB', {
@@ -178,7 +181,7 @@ static const char Dashboard[] PROGMEM = R"HTML(
       const row = body.insertRow();
       row.insertCell().textContent = timestamp ? formatTimestamp(timestamp, localDate) : 'Time unavailable';
       row.insertCell().textContent = formatTemperature(probe);
-      row.insertCell().textContent = battery ? (battery / 1000).toFixed(2) + ' V' : '—';
+      row.insertCell().textContent = formatBattery(battery);
     }
     element('range').textContent = (offset + 1) + '–' + Math.min(offset + pageSize, rows.length) + ' of ' + rows.length;
     element('newer').disabled = offset === 0;
@@ -192,7 +195,9 @@ static const char Dashboard[] PROGMEM = R"HTML(
       const data = await response.json();
       sampleInterval = data.interval;
       element('temperature').textContent = data.latest === null ? '—' : formatTemperature(data.latest);
+      element('battery').textContent = formatBattery(data.batteryMv);
       const status = [data.sensor];
+      if (data.alarm) status.push(data.alarm);
       if (!data.storage) status.push('History storage unavailable');
       if (!data.clock) status.push('Waiting for network time');
       element('status').textContent = status.join(' · ');
@@ -213,14 +218,15 @@ static const char Dashboard[] PROGMEM = R"HTML(
 )HTML";
 
 String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved,
-                    const char* pushToken, const char* pushUser, int16_t frostThreshold, bool frostAlert,
-                    bool offlineAlert, const String& pushStatus, uint16_t interval, bool paired,
-                    const char* pairingStatus) {
+                    const char* pushToken, const char* pushUser, int16_t lowerLimit, int16_t upperLimit,
+                    bool lowerAlert, bool upperAlert, bool offlineAlert, const String& pushStatus,
+                    uint16_t interval, bool paired,
+                    const char* pairingStatus, const TemperatureLedSettings* temperatureLed) {
   const String field = String(F("<input type=\"hidden\" name=\"csrf\" value=\"")) + csrf + F("\">");
   String page;
-  page.reserve(6500);
+  page.reserve(temperatureLed ? 7500 : 6500);
   page += FPSTR(Head);
-  page += F("<header><nav><strong>Greenhouse</strong><a href=\"/\">History</a></nav></header>"
+  page += F("<header><nav><strong>Greenhouse</strong><a href=\"/history\">History</a></nav></header>"
             "<main><h1>Settings</h1><section><h2>Home Wi-Fi</h2>"
             "<p class=\"muted\">Enter your 2.4 GHz network. Leave the password blank to keep "
             "the saved password for the same network. Clear the network name to use setup Wi-Fi only.</p>"
@@ -235,6 +241,13 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
     page += F(" checked");
   }
   page += F("> Open network</label><button>Save Wi-Fi</button></form></section>"
+            "<section><h2>Setup Wi-Fi</h2><p class=\"muted\">The proxy and paired sensor use this password "
+            "for their setup networks. The sensor applies it on its next successful poll.</p>"
+            "<form method=\"post\" action=\"/settings/setup-wifi\">");
+  page += field;
+  page += F("<label for=\"setupPassword\">Setup Wi-Fi password</label>"
+            "<input id=\"setupPassword\" name=\"setupPassword\" type=\"password\" minlength=\"8\" maxlength=\"32\" "
+            "required autocomplete=\"new-password\"><button>Save setup Wi-Fi password</button></form></section>"
             "<section><h2>Sensor pairing</h2><p class=\"muted\">");
   page += paired ? F("A sensor is paired. ") : F("No sensor is paired. ");
   page += escapeHtml(pairingStatus);
@@ -254,7 +267,52 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
             "type=\"number\" min=\"10\" max=\"3600\" required value=\"");
   page += String(interval);
   page += F("\"><button>Save interval</button></form></section>"
-            "<section><h2>Pushover</h2><p class=\"muted\">");
+            "<section><h2>Temperature limits</h2><form method=\"post\" action=\"/settings/temperature\">");
+  page += field;
+  page += F("<label for=\"lowerLimit\">Lower limit (°C)</label><input id=\"lowerLimit\" name=\"lowerLimit\" "
+            "type=\"number\" min=\"-55\" max=\"125\" step=\"0.01\" required value=\"");
+  page += String(lowerLimit / 100.0, 2);
+  page += F("\"><label><input type=\"checkbox\" name=\"lowerAlert\"");
+  if (lowerAlert) {
+    page += F(" checked");
+  }
+  page += F("> Alarm below the lower limit</label>"
+            "<label for=\"upperLimit\">Upper limit (°C)</label><input id=\"upperLimit\" name=\"upperLimit\" "
+            "type=\"number\" min=\"-55\" max=\"125\" step=\"0.01\" required value=\"");
+  page += String(upperLimit / 100.0, 2);
+  page += F("\"><label><input type=\"checkbox\" name=\"upperAlert\"");
+  if (upperAlert) {
+    page += F(" checked");
+  }
+  page += F("> Alarm above the upper limit</label><button>Save limits</button></form></section>");
+  if (temperatureLed) {
+    char color[8];
+    snprintf(color, sizeof(color), "#%06lx", static_cast<unsigned long>(temperatureLed->color));
+    page += F("<section><h2>Temperature alarm LED</h2><p class=\"muted\">"
+              "The CYD's RGB LED flashes while the temperature is outside the configured limits.</p>"
+              "<form method=\"post\" action=\"/settings/alarm-led\">");
+    page += field;
+    page += F("<label><input type=\"checkbox\" name=\"ledEnabled\" value=\"1\"");
+    if (temperatureLed->enabled) {
+      page += F(" checked");
+    }
+    page += F("> Enable LED flashes</label>"
+              "<label for=\"ledBrightness\">Brightness (%)</label><input id=\"ledBrightness\" name=\"ledBrightness\" "
+              "type=\"number\" min=\"1\" max=\"");
+    page += String(MaxTemperatureLedBrightness);
+    page += F("\" required value=\"");
+    page += String(temperatureLed->brightness);
+    page += F("\"><label for=\"ledColor\">Flash color</label>"
+              "<input id=\"ledColor\" name=\"ledColor\" type=\"color\" value=\"");
+    page += color;
+    page += F("\"><label for=\"ledPeriod\">Flash period (seconds)</label><input id=\"ledPeriod\" name=\"ledPeriod\" "
+              "type=\"number\" min=\"1\" max=\"");
+    page += String(MaxTemperatureLedPeriod);
+    page += F("\" required value=\"");
+    page += String(temperatureLed->periodSeconds);
+    page += F("\"><button>Save LED settings</button></form></section>");
+  }
+  page += F("<section><h2>Pushover</h2><p class=\"muted\">");
   if (*pushToken && *pushUser) {
     page += F("Both Pushover keys are saved.");
   } else if (*pushToken) {
@@ -279,22 +337,14 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
     page += F(" checked");
   }
   page += F("> Alert after three sampling intervals without readings</label>"
-            "<label><input type=\"checkbox\" name=\"frostAlert\"");
-  if (frostAlert) {
-    page += F(" checked");
-  }
-  page += F("> Alert at or below frost threshold</label>"
-            "<label for=\"frostThreshold\">Frost threshold (°C)</label><input id=\"frostThreshold\" "
-            "name=\"frostThreshold\" type=\"number\" min=\"-55\" max=\"50\" step=\"0.01\" value=\"");
-  page += String(frostThreshold / 100.0, 2);
-  page += F("\" required><button>Save Pushover</button></form>"
+            "<button>Save Pushover</button></form>"
             "<form method=\"post\" action=\"/settings/test\">");
   page += field;
   page += F("<button>Send test notification</button></form><p role=\"status\">");
   page += escapeHtml(pushStatus);
   page += F("</p><p><a href=\"/settings\">Refresh notification status</a></p></section>"
             "<section><h2>Login</h2><p>Use 8 to 64 printable characters. Enter <code>admin</code> "
-            "to restore the initial setup login and the original Core2 Wi-Fi key for home-network access.</p>");
+            "to restore the default web password.</p>");
   page += gh::passwordForm("/settings/password", csrf);
   page += F("</section></main>"
             "<script>"

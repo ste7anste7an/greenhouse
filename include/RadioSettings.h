@@ -20,8 +20,11 @@ class RadioSettings {
   bool setPairing(const Pairing& pairing);
   bool stagePairing(const Pairing& pairing);
   void clearStagedPairing();
+  bool resetToDefaults();
   bool takePairingCode(char (&code)[MaxPairingCodeLength + 1]);
-  String setupPassword() { return storage_.getString("setup", ""); }
+  String setupPassword();
+  const gh::SetupWifi& setupWifi() const { return setupWifi_; }
+  bool setSetupWifi(const gh::SetupWifi& wifi);
   String webPassword();
   bool setWebPassword(const String& password);
   uint8_t lastChannel();
@@ -40,6 +43,7 @@ class RadioSettings {
   Preferences storage_;
   Pairing pairing_{};
   Pairing stagedPairing_{};
+  gh::SetupWifi setupWifi_{};
   uint8_t localMac_[6]{};
   char pairingCode_[MaxPairingCodeLength + 1]{};
   uint16_t interval_ = gh::Interval;

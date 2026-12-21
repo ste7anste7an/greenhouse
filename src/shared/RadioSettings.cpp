@@ -6,6 +6,7 @@
 namespace {
 
 constexpr uint8_t EmptyPeer[6]{};
+constexpr char SensorResetKey[] = "sensorReset";
 
 bool validPeer(const uint8_t* peer, const uint8_t* local) {
   return !(peer[0] & 1) && memcmp(peer, EmptyPeer, 6) != 0 && memcmp(peer, local, 6) != 0;
@@ -42,11 +43,25 @@ void RadioSettings::begin(const char* role, const char* partition) {
                 localMac_[2], localMac_[3], localMac_[4], localMac_[5]);
   stored_ = storage_.begin("ghradio", false, partition);
   if (stored_) {
-    paired_ = storage_.getBytesLength("pair") == sizeof(pairing_) &&
+    if (storage_.getType("setupQr") == PT_BLOB && storage_.getBytesLength("setupQr") == sizeof(setupWifi_) &&
+        (storage_.getBytes("setupQr", &setupWifi_, sizeof(setupWifi_)) != sizeof(setupWifi_) ||
+         !gh::validSetupWifi(setupWifi_))) {
+      setupWifi_ = {};
+    }
+    if (storage_.isKey(SensorResetKey)) {
+      if (!resetToDefaults()) {
+        setupRequested_ = true;
+        Serial.println("Could not complete the radio settings reset");
+      }
+      return;
+    }
+    paired_ = storage_.getType("pair") == PT_BLOB &&
+              storage_.getBytesLength("pair") == sizeof(pairing_) &&
               storage_.getBytes("pair", &pairing_, sizeof(pairing_)) == sizeof(pairing_) &&
               (memcmp(pairing_.peer, EmptyPeer, sizeof(EmptyPeer)) == 0 ||
                validPeer(pairing_.peer, localMac_));
-    staged_ = storage_.getBytesLength("pending") == sizeof(stagedPairing_) &&
+    staged_ = storage_.getType("pending") == PT_BLOB &&
+              storage_.getBytesLength("pending") == sizeof(stagedPairing_) &&
               storage_.getBytes("pending", &stagedPairing_, sizeof(stagedPairing_)) == sizeof(stagedPairing_) &&
               validPeer(stagedPairing_.peer, localMac_);
     const uint16_t saved = storage_.getUShort("interval", gh::Interval);
@@ -113,6 +128,27 @@ void RadioSettings::clearStagedPairing() {
   }
 }
 
+bool RadioSettings::resetToDefaults() {
+  if (!stored_ || (!storage_.isKey(SensorResetKey) && !storage_.putBool(SensorResetKey, true))) {
+    return false;
+  }
+  mbedtls_platform_zeroize(&pairing_, sizeof(pairing_));
+  mbedtls_platform_zeroize(&stagedPairing_, sizeof(stagedPairing_));
+  mbedtls_platform_zeroize(pairingCode_, sizeof(pairingCode_));
+  mbedtls_platform_zeroize(&setupWifi_, sizeof(setupWifi_));
+  paired_ = false;
+  staged_ = false;
+  interval_ = gh::Interval;
+  setupRequested_ = true;
+  constexpr const char* keys[] = {"pair", "pending", "interval", "channel", "setupQr", "setup", gh::WebPasswordKey};
+  for (const char* key : keys) {
+    if (storage_.isKey(key) && !storage_.remove(key)) {
+      return false;
+    }
+  }
+  return storage_.remove(SensorResetKey);
+}
+
 bool RadioSettings::validPairingCode(const char* value) {
   const size_t length = value ? strlen(value) : 0;
   if (length < MinPairingCodeLength || length > MaxPairingCodeLength) {
@@ -137,6 +173,30 @@ bool RadioSettings::takePairingCode(char (&code)[MaxPairingCodeLength + 1]) {
 
 String RadioSettings::webPassword() {
   return storage_.getString(gh::WebPasswordKey, gh::DefaultSetupLogin);
+}
+
+String RadioSettings::setupPassword() {
+  if (gh::validSetupWifi(setupWifi_)) {
+    return setupWifi_.key;
+  }
+  const String password = stored_ ? storage_.getString("setup", "") : String();
+  return password.length() >= gh::SetupWifiMinPasswordLength && password.length() <= 63
+         ? password : String(gh::DefaultSetupWifiPassword);
+}
+
+bool RadioSettings::setSetupWifi(const gh::SetupWifi& wifi) {
+  if (!stored_ || !gh::validSetupWifi(wifi)) {
+    return false;
+  }
+  if (memcmp(&setupWifi_, &wifi, sizeof(wifi)) == 0) {
+    return true;
+  }
+  if (storage_.putBytes("setupQr", &wifi, sizeof(wifi)) != sizeof(wifi)) {
+    return false;
+  }
+  setupWifi_ = wifi;
+  Serial.println("Shared setup Wi-Fi saved");
+  return true;
 }
 
 bool RadioSettings::setWebPassword(const String& password) {
@@ -196,6 +256,21 @@ bool RadioSettings::command() {
                        !strtok_r(nullptr, " ", &next) && storage_.putString("setup", password) == length;
     Serial.println(saved ? "Setup password saved" : "Setup password rejected");
     return false;
+  }
+  if (strcmp(op, "APSETUP") == 0) {
+    const char* ssid = strtok_r(nullptr, " ", &next);
+    const char* key = next;
+    gh::SetupWifi wifi{};
+    const bool saved = ssid && key && strlen(ssid) == sizeof(wifi.ssid) - 1 &&
+                       gh::validSetupWifiPassword(key);
+    if (saved) {
+      strlcpy(wifi.ssid, ssid, sizeof(wifi.ssid));
+      strlcpy(wifi.key, key, sizeof(wifi.key));
+    }
+    const bool updated = saved && setSetupWifi(wifi);
+    Serial.println(updated ? "Setup profile saved" : "Setup profile rejected");
+    mbedtls_platform_zeroize(&wifi, sizeof(wifi));
+    return updated;
   }
   if (strcmp(op, "SETUP") == 0) {
     setupRequested_ = true;

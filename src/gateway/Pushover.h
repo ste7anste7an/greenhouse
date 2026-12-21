@@ -2,7 +2,7 @@
 
 #include <Arduino.h>
 
-enum class PushKind : uint8_t { Test, Offline, Frost };
+enum class PushKind : uint8_t { Test, Offline, BelowLimit, AboveLimit };
 
 struct PushJob {
   char token[31];

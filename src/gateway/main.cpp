@@ -1,12 +1,21 @@
 #include <Arduino.h>
+#include <DNSServer.h>
+#ifdef GREENHOUSE_CYD_PROXY
+#include <driver/gpio.h>
+#include <driver/ledc.h>
+#include "CydDisplay.h"
+#else
 #include <M5Unified.h>
+#endif
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <atomic>
 #include <esp_sntp.h>
+#include <esp_timer.h>
 #include <esp_wifi.h>
 #include <math.h>
+#include <mbedtls/platform_util.h>
 
 #include "Greenhouse.h"
 #include "History.h"
@@ -29,10 +38,16 @@ struct Settings {
   char wifiPassword[64];
   char pushToken[31];
   char pushUser[31];
-  int16_t frostThreshold;
-  bool frostAlert;
+  int16_t lowerLimit;
+  bool lowerAlert;
   bool offlineAlert;
+  int16_t upperLimit;
+  bool upperAlert;
 };
+
+constexpr size_t LegacySettingsSize = offsetof(Settings, upperLimit);
+static_assert(LegacySettingsSize == 164, "Previous gateway settings layout changed");
+constexpr int16_t DefaultUpperLimit = 3500;
 
 struct Alarm {
   bool active = false;
@@ -41,14 +56,54 @@ struct Alarm {
 };
 
 Preferences preferences;
+#ifdef GREENHOUSE_CYD_PROXY
+CydDisplay proxyDisplay;
+constexpr int ButtonX = 12;
+constexpr int ButtonY = 201;
+constexpr int ButtonWidth = 142;
+constexpr int ButtonHeight = 32;
+constexpr int FactoryResetPin = 0;
+constexpr uint32_t FactoryResetWindow = 3000;
+constexpr uint32_t FactoryResetHold = 2500;
+constexpr uint32_t ScreenTimeout = 10000;
+constexpr uint8_t ScreenBrightness = 128;
+struct RgbChannel {
+  gpio_num_t pin;
+  ledc_channel_t channel;
+  uint8_t shift;
+};
+constexpr RgbChannel RgbChannels[] = {
+    {GPIO_NUM_4, LEDC_CHANNEL_0, 16},
+    {GPIO_NUM_16, LEDC_CHANNEL_1, 8},
+    {GPIO_NUM_17, LEDC_CHANNEL_2, 0},
+};
+// Keep the RGB PWM on a separate timer bank from the LCD backlight.
+constexpr ledc_mode_t LedPwmMode = LEDC_LOW_SPEED_MODE;
+constexpr ledc_timer_t LedPwmTimer = LEDC_TIMER_0;
+constexpr uint64_t LedFlashDurationUs = 200000;
+constexpr char TemperatureLedKey[] = "alarmLed";
+TemperatureLedSettings temperatureLedSettings;
+static_assert(sizeof(TemperatureLedSettings) == 8, "Alarm LED settings layout changed");
+esp_timer_handle_t ledOffTimer;
+uint32_t startupAt;
+uint32_t resetPressedAt;
+bool resetButtonHeld;
+bool resetWindowClosed;
+uint32_t lastScreenTouch;
+bool screenAwake = true;
+#else
+auto& proxyDisplay = M5.Display;
+#endif
 WebServer web(80);
+DNSServer setupDns;
 History history;
 Pushover pushover;
 RadioSettings radioSettings;
 SecureRadio radio;
 GatewayPairing pairing;
 Settings settings{};
-String setupWifiPassword;
+char installationName[sizeof(gh::SetupWifi::ssid)];
+const gh::SetupWifi& setupWifi = radioSettings.setupWifi();
 String webPassword;
 String csrf;
 String apName;
@@ -58,9 +113,13 @@ bool espNowReady;
 bool radioSession;
 bool radioConnected;
 bool apRunning;
+bool qrVisible;
+gh::SetupTarget qrTarget = gh::SetupTarget::Proxy;
 bool wasConnected;
 bool connecting;
 bool applyWifi;
+bool applySetupWifi;
+uint32_t setupWifiChangedAt;
 bool pushBusy;
 bool pushTest;
 uint8_t lastWifiChannel = gh::DefaultChannel;
@@ -74,7 +133,8 @@ uint16_t activeInterval = gh::Interval;
 bool heardSensor;
 std::atomic<bool> ntpSynchronized{false};
 Alarm offline;
-Alarm frost;
+Alarm lowTemperature;
+Alarm highTemperature;
 int16_t lastValidProbe = gh::InvalidTemperature;
 int8_t coreRssi = gh::UnknownRssi;
 int8_t sensorRssi = gh::UnknownRssi;
@@ -110,11 +170,14 @@ void startRadio() {
 }
 
 void startAccessPoint() {
-  if (apRunning || setupWifiPassword.isEmpty()) {
+  if (apRunning) {
     return;
   }
-  apRunning = WiFi.softAP(apName.c_str(), setupWifiPassword.c_str(), lastWifiChannel);
+  const char* key = gh::validSetupWifi(setupWifi) ? setupWifi.key : gh::DefaultSetupWifiPassword;
+  apRunning = WiFi.softAP(apName.c_str(), key, lastWifiChannel);
   if (apRunning) {
+    setupDns.setTTL(0);
+    setupDns.start(53, "*", WiFi.softAPIP());
     Serial.printf("Setup Wi-Fi: %s, http://%s/\n", apName.c_str(), WiFi.softAPIP().toString().c_str());
   } else {
     Serial.println("Could not start setup Wi-Fi");
@@ -145,6 +208,7 @@ void serviceWifi() {
     connecting = false;
     if (!wasConnected) {
       if (apRunning) {
+        setupDns.stop();
         WiFi.softAPdisconnect(true);
         apRunning = false;
       }
@@ -185,8 +249,25 @@ uint32_t readingTime(const Reading& reading) {
   return 0;
 }
 
+void checkTemperatureLimits() {
+  const bool valid = gh::validTemperature(lastValidProbe);
+  lowTemperature.active = valid && lastValidProbe < settings.lowerLimit;
+  highTemperature.active = valid && lastValidProbe > settings.upperLimit;
+}
+
+const char* temperatureAlarm() {
+  if (settings.lowerAlert && lowTemperature.active) {
+    return "Below lower limit";
+  }
+  if (settings.upperAlert && highTemperature.active) {
+    return "Above upper limit";
+  }
+  return "";
+}
+
 void processReading(const gh::Data& data) {
   const uint32_t now = gh::unixTime();
+  const int8_t proxyRssi = radio.rssi();
   const Reading* existing = history.find(data.header.session, data.header.sequence);
   if (!existing) {
     const Reading reading{
@@ -200,12 +281,11 @@ void processReading(const gh::Data& data) {
     if (reading.live) {
       latestLive = reading;
       haveLiveReading = true;
-      coreRssi = radio.rssi();
+      coreRssi = proxyRssi;
       sensorRssi = gh::UnknownRssi;
       if (gh::validTemperature(reading.probe)) {
         lastValidProbe = reading.probe;
-        // Clear only after the temperature rises 1 C above the threshold.
-        frost.active = reading.probe <= settings.frostThreshold + (frost.active ? 100 : 0);
+        checkTemperatureLimits();
       }
     }
   }
@@ -213,10 +293,23 @@ void processReading(const gh::Data& data) {
   heardSensor = true;
   lastContact = millis();
   offline.active = false;
-  gh::Ack reply{
+  const gh::Ack reply{
       {gh::Magic, gh::Version, gh::AckType, gh::Node, data.header.sequence, data.header.session},
       currentChannel(), radioSettings.interval(), now};
-  if (radio.write(&reply, sizeof(reply)) == sizeof(reply)) {
+  uint8_t response[sizeof(gh::AckWithSetupWifi) + sizeof(proxyRssi)];
+  size_t replySize = sizeof(reply);
+  memcpy(response, &reply, replySize);
+  if (data.ageSeconds == 0 && (data.flags & gh::RequestSetupWifi) && gh::validSetupWifi(setupWifi)) {
+    memcpy(response + replySize, &setupWifi, sizeof(setupWifi));
+    replySize += sizeof(setupWifi);
+  }
+  if (data.ageSeconds == 0 && (data.flags & gh::RequestProxyRssi)) {
+    memcpy(response + replySize, &proxyRssi, sizeof(proxyRssi));
+    replySize += sizeof(proxyRssi);
+  }
+  const int written = radio.write(response, replySize);
+  mbedtls_platform_zeroize(response, sizeof(response));
+  if (written == static_cast<int>(replySize)) {
     activeInterval = reply.intervalSeconds;
   }
 }
@@ -280,7 +373,7 @@ void serviceRadio() {
         signal.header.session == latestLive.nodeSession && signal.header.sequence == latestLive.sequence &&
         gh::validRssi(signal.sensorRssi)) {
       sensorRssi = signal.sensorRssi;
-      Serial.printf("ESP-NOW RX Core2 %d dBm, sensor %d dBm\n", coreRssi, sensorRssi);
+      Serial.printf("ESP-NOW RX proxy %d dBm, sensor %d dBm\n", coreRssi, sensorRssi);
     }
   } else if (length <= 0 && !SecureRadio::waiting(length)) {
     resetRadioSession(false);
@@ -310,6 +403,23 @@ bool queuePush(PushKind kind, bool active, const char* message) {
   return pushBusy;
 }
 
+bool alarmDue(const Alarm& alarm, uint32_t now) {
+  return alarm.active != alarm.reported &&
+         (alarm.nextAttempt == 0 || static_cast<int32_t>(now - alarm.nextAttempt) >= 0);
+}
+
+void queueTemperatureAlarm(PushKind kind, const Alarm& alarm, int16_t limit) {
+  const bool lower = kind == PushKind::BelowLimit;
+  const char* change = lower ? "lower-temperature alarm" : "upper-temperature alarm";
+  if (!alarm.active) {
+    change = lower ? "lower-temperature alarm cleared" : "upper-temperature alarm cleared";
+  }
+  char message[128];
+  snprintf(message, sizeof(message), "Greenhouse %s. Probe %.2f C (limit %.2f C).",
+           change, lastValidProbe / 100.0, limit / 100.0);
+  queuePush(kind, alarm.active, message);
+}
+
 void servicePushover() {
   const uint32_t now = millis();
   if (radioSettings.paired() && now - lastContact >= 3000UL * activeInterval) {
@@ -329,7 +439,8 @@ void servicePushover() {
         pushStatus = "Could not reach Pushover over HTTPS.";
       }
       if (result.kind != PushKind::Test) {
-        Alarm& alarm = result.kind == PushKind::Offline ? offline : frost;
+        Alarm& alarm = result.kind == PushKind::Offline ? offline :
+                       result.kind == PushKind::BelowLimit ? lowTemperature : highTemperature;
         if (accepted) {
           alarm.reported = result.active;
           alarm.nextAttempt = 0;
@@ -350,25 +461,23 @@ void servicePushover() {
     return;
   }
 
-  if (settings.offlineAlert && offline.active != offline.reported &&
-      (offline.nextAttempt == 0 || static_cast<int32_t>(now - offline.nextAttempt) >= 0)) {
+  if (settings.offlineAlert && alarmDue(offline, now)) {
     queuePush(PushKind::Offline, offline.active,
               offline.active ? "No greenhouse readings received in three sampling intervals."
                              : "The greenhouse sensor is back online.");
-  } else if (settings.frostAlert && frost.active != frost.reported &&
-             (frost.nextAttempt == 0 || static_cast<int32_t>(now - frost.nextAttempt) >= 0)) {
-    char message[128];
-    snprintf(message, sizeof(message), "Greenhouse %s. Probe %.2f C (alert threshold %.2f C).",
-             frost.active ? "frost alert" : "temperature recovered",
-             lastValidProbe / 100.0, settings.frostThreshold / 100.0);
-    queuePush(PushKind::Frost, frost.active, message);
+  } else if (settings.lowerAlert && alarmDue(lowTemperature, now)) {
+    queueTemperatureAlarm(PushKind::BelowLimit, lowTemperature, settings.lowerLimit);
+  } else if (settings.upperAlert && alarmDue(highTemperature, now)) {
+    queueTemperatureAlarm(PushKind::AboveLimit, highTemperature, settings.upperLimit);
   }
 }
 
+bool viaSetupWifi() {
+  return apRunning && WiFi.status() != WL_CONNECTED && web.client().localIP() == WiFi.softAPIP();
+}
+
 bool authorize(bool post = false) {
-  const bool viaSetup = apRunning && WiFi.status() != WL_CONNECTED && web.client().localIP() == WiFi.softAPIP();
-  const char* initialPassword = viaSetup ? gh::DefaultSetupLogin : setupWifiPassword.c_str();
-  const char* password = webPassword.isEmpty() ? initialPassword : webPassword.c_str();
+  const char* password = webPassword.isEmpty() ? gh::DefaultSetupLogin : webPassword.c_str();
   return gh::authorizeWeb(web, Realm, password, post ? &csrf : nullptr);
 }
 
@@ -378,7 +487,7 @@ void saveWebPassword() {
   }
   const String password = web.arg("newPassword");
   if (!gh::validWebPassword(password)) {
-    web.send(400, "text/plain", "Use 8 to 64 printable characters, or admin to restore the initial setup login.");
+    web.send(400, "text/plain", "Use 8 to 64 printable characters, or admin to restore the default web login.");
     return;
   }
   const bool useInitialLogin = password == gh::DefaultSetupLogin;
@@ -405,6 +514,34 @@ bool saveSettings(const Settings& updated) {
 void returnToSettings() {
   web.sendHeader("Location", "/settings");
   web.send(303);
+}
+
+void saveSetupWifiPassword() {
+  if (!authorize(true)) {
+    return;
+  }
+  const String password = web.arg("setupPassword");
+  if (password.length() != strlen(password.c_str()) || !gh::validSetupWifiPassword(password.c_str())) {
+    web.send(400, "text/plain", "Use 8 to 32 printable characters for setup Wi-Fi.");
+    return;
+  }
+  gh::SetupWifi updated{};
+  strlcpy(updated.ssid, gh::validSetupWifi(setupWifi) ? setupWifi.ssid : installationName, sizeof(updated.ssid));
+  strlcpy(updated.key, password.c_str(), sizeof(updated.key));
+  const bool changed = strcmp(setupWifi.key, updated.key) != 0;
+  if (!radioSettings.setSetupWifi(updated)) {
+    web.send(500, "text/plain", "Could not save the setup Wi-Fi password.");
+    return;
+  }
+  if (changed) {
+    applySetupWifi = true;
+    setupWifiChangedAt = millis();
+  }
+  if (changed && viaSetupWifi()) {
+    web.send(200, "text/plain", "Saved. Reconnect to setup Wi-Fi with the new password and open http://192.168.4.1/.");
+  } else {
+    returnToSettings();
+  }
 }
 
 void saveWifi() {
@@ -470,27 +607,86 @@ void savePush() {
       strlcpy(updated.pushUser, user.c_str(), sizeof(updated.pushUser));
     }
   }
-  const String thresholdText = web.arg("frostThreshold");
-  char* end = nullptr;
-  const double threshold = strtod(thresholdText.c_str(), &end);
-  if (end == thresholdText.c_str() || *end != '\0' ||
-      !isfinite(threshold) || threshold < -55.0 || threshold > 50.0) {
-    web.send(400, "text/plain", "Enter a frost threshold between -55 and 50 C.");
-    return;
-  }
-  updated.frostThreshold = lround(threshold * 100);
-  updated.frostAlert = web.hasArg("frostAlert");
   updated.offlineAlert = web.hasArg("offlineAlert");
   if (saveSettings(updated)) {
     ++pushConfigVersion;
     pushTest = false;
     pushStatus = "Pushover settings saved.";
-    offline.reported = frost.reported = false;
-    offline.nextAttempt = frost.nextAttempt = 0;
-    frost.active = gh::validTemperature(lastValidProbe) && lastValidProbe <= settings.frostThreshold;
+    offline.reported = lowTemperature.reported = highTemperature.reported = false;
+    offline.nextAttempt = lowTemperature.nextAttempt = highTemperature.nextAttempt = 0;
     returnToSettings();
   }
 }
+
+bool readTemperatureLimit(const String& text, int16_t& limit) {
+  const char* begin = text.c_str();
+  char* end = nullptr;
+  const double value = strtod(begin, &end);
+  if (end == begin || end != begin + text.length() || !isfinite(value) || value < -55.0 || value > 125.0) {
+    return false;
+  }
+  limit = lround(value * 100);
+  return true;
+}
+
+void saveTemperatureLimits() {
+  if (!authorize(true)) {
+    return;
+  }
+  Settings updated = settings;
+  if (!readTemperatureLimit(web.arg("lowerLimit"), updated.lowerLimit) ||
+      !readTemperatureLimit(web.arg("upperLimit"), updated.upperLimit) ||
+      updated.lowerLimit >= updated.upperLimit) {
+    web.send(400, "text/plain", "Enter limits from -55 to 125 C with the lower limit below the upper limit.");
+    return;
+  }
+  updated.lowerAlert = web.hasArg("lowerAlert");
+  updated.upperAlert = web.hasArg("upperAlert");
+  if (saveSettings(updated)) {
+    ++pushConfigVersion;
+    lowTemperature = {};
+    highTemperature = {};
+    checkTemperatureLimits();
+    returnToSettings();
+  }
+}
+
+#ifdef GREENHOUSE_CYD_PROXY
+bool validTemperatureLedSettings(const TemperatureLedSettings& led) {
+  return led.enabled <= 1 && led.color <= 0xffffff &&
+         led.brightness >= 1 && led.brightness <= MaxTemperatureLedBrightness &&
+         led.periodSeconds >= 1 && led.periodSeconds <= MaxTemperatureLedPeriod;
+}
+
+unsigned long readLedNumber(const String& text) {
+  return strspn(text.c_str(), "0123456789") == text.length() ? strtoul(text.c_str(), nullptr, 10) : 0;
+}
+
+void saveTemperatureLedSettings() {
+  if (!authorize(true)) {
+    return;
+  }
+  const String color = web.arg("ledColor");
+  const unsigned long brightness = readLedNumber(web.arg("ledBrightness"));
+  const unsigned long period = readLedNumber(web.arg("ledPeriod"));
+  if (color.length() != 7 || color[0] != '#' || strspn(color.c_str() + 1, "0123456789abcdefABCDEF") != 6 ||
+      brightness < 1 || brightness > MaxTemperatureLedBrightness || period < 1 || period > MaxTemperatureLedPeriod) {
+    web.send(400, "text/plain", "Choose an RGB color, brightness from 1 to 100%, and a period from 1 to 3600 seconds.");
+    return;
+  }
+  TemperatureLedSettings updated;
+  updated.color = strtoul(color.c_str() + 1, nullptr, 16);
+  updated.periodSeconds = period;
+  updated.brightness = brightness;
+  updated.enabled = web.hasArg("ledEnabled");
+  if (!settingsStorage || preferences.putBytes(TemperatureLedKey, &updated, sizeof(updated)) != sizeof(updated)) {
+    web.send(500, "text/plain", "Could not save the LED settings.");
+    return;
+  }
+  temperatureLedSettings = updated;
+  returnToSettings();
+}
+#endif
 
 void testPush() {
   if (!authorize(true)) {
@@ -558,15 +754,195 @@ const char* sensorStatus() {
          heardSensor ? "Sensor online" : "Waiting for sensor";
 }
 
-void updateDisplay() {
+constexpr int HeaderHeight = 50;
+
+#ifdef GREENHOUSE_CYD_PROXY
+bool latestTemperatureOutsideLimits() {
+  return haveLiveReading && gh::validTemperature(latestLive.probe) &&
+         (latestLive.probe < settings.lowerLimit || latestLive.probe > settings.upperLimit);
+}
+
+void setTemperatureLed(uint32_t color, uint8_t brightness) {
+  for (const auto& channel : RgbChannels) {
+    const uint32_t component = (color >> channel.shift) & 0xff;
+    const uint32_t duty = (component * brightness + 50) / 100;
+    ledc_set_duty_and_update(LedPwmMode, channel.channel, duty, 0);
+  }
+}
+
+void beginTemperatureLed() {
+  for (const auto& channel : RgbChannels) {
+    gpio_set_level(channel.pin, 1);
+    gpio_set_direction(channel.pin, GPIO_MODE_OUTPUT);
+  }
+  ledc_timer_config_t pwm{};
+  pwm.speed_mode = LedPwmMode;
+  pwm.timer_num = LedPwmTimer;
+  pwm.duty_resolution = LEDC_TIMER_8_BIT;
+  pwm.freq_hz = 2000;
+  pwm.clk_cfg = LEDC_AUTO_CLK;
+  if (ledc_timer_config(&pwm) != ESP_OK) {
+    Serial.println("Could not start the RGB LED PWM timer");
+    return;
+  }
+  for (const auto& channel : RgbChannels) {
+    ledc_channel_config_t output{};
+    output.gpio_num = channel.pin;
+    output.speed_mode = LedPwmMode;
+    output.channel = channel.channel;
+    output.timer_sel = LedPwmTimer;
+    output.flags.output_invert = 1;  // The CYD LED has a common anode.
+    if (ledc_channel_config(&output) != ESP_OK) {
+      Serial.println("Could not start an RGB LED output");
+      return;
+    }
+  }
+  // ESP-IDF 4 requires the fade service for ledc_set_duty_and_update().
+  const esp_err_t fadeStatus = ledc_fade_func_install(0);
+  if (fadeStatus != ESP_OK && fadeStatus != ESP_ERR_INVALID_STATE) {
+    Serial.printf("Could not initialize RGB LED duty updates: %s\n", esp_err_to_name(fadeStatus));
+    return;
+  }
+  esp_timer_create_args_t offTimer{};
+  offTimer.callback = [](void*) { setTemperatureLed(0, 0); };
+  offTimer.name = "temperature-led";
+  if (esp_timer_create(&offTimer, &ledOffTimer) != ESP_OK) {
+    Serial.println("Could not start the RGB LED flash timer");
+  }
+}
+
+void serviceTemperatureLed() {
+  if (!ledOffTimer) {
+    return;
+  }
+  static bool alarmLedActive;
+  static uint32_t lastFlash;
+  const bool shouldFlash = temperatureLedSettings.enabled && heardSensor && !offline.active &&
+                           latestLive.gatewaySession == gatewaySession && latestTemperatureOutsideLimits();
+  if (!shouldFlash && alarmLedActive) {
+    esp_timer_stop(ledOffTimer);
+    setTemperatureLed(0, 0);
+  }
+  const uint32_t now = millis();
+  if (shouldFlash && (!alarmLedActive || now - lastFlash >= temperatureLedSettings.periodSeconds * 1000UL)) {
+    setTemperatureLed(temperatureLedSettings.color, temperatureLedSettings.brightness);
+    if (esp_timer_start_once(ledOffTimer, LedFlashDurationUs) != ESP_OK) {
+      setTemperatureLed(0, 0);
+    }
+    lastFlash = now;
+  }
+  alarmLedActive = shouldFlash;
+}
+
+void drawTouchButton(int x, int width, const char* label) {
+  proxyDisplay.fillRoundRect(x, ButtonY, width, ButtonHeight, 5, TFT_DARKGREEN);
+  proxyDisplay.setTextColor(TFT_WHITE);
+  proxyDisplay.setTextSize(2);
+  proxyDisplay.setTextDatum(lgfx::middle_center);
+  proxyDisplay.drawString(label, x + width / 2, ButtonY + ButtonHeight / 2);
+  proxyDisplay.setTextDatum(lgfx::middle_left);
+}
+
+void updateHeaderTemperature(uint32_t now, bool redraw) {
+  static char previousTemperature[16]{};
+  static bool wasOutOfRange;
+  static bool previousRed;
+  static uint32_t blinkStarted;
+
+  const bool valid = haveLiveReading && gh::validTemperature(latestLive.probe);
+  const bool outOfRange = latestTemperatureOutsideLimits();
+  if (outOfRange && !wasOutOfRange) {
+    blinkStarted = now;
+  }
+  wasOutOfRange = outOfRange;
+  const bool red = outOfRange && ((now - blinkStarted) / 1000) % 2 == 0;
+
+  char temperature[16];
+  if (valid) {
+    snprintf(temperature, sizeof(temperature), "%.2f C", latestLive.probe / 100.0);
+  } else {
+    strlcpy(temperature, haveLiveReading ? "No probe" : "No reading", sizeof(temperature));
+  }
+  if (!redraw && red == previousRed && strcmp(temperature, previousTemperature) == 0) {
+    return;
+  }
+
+  auto& display = proxyDisplay;
+  const int left = display.width() / 2;
+  display.fillRect(left, 0, display.width() - left, HeaderHeight, red ? TFT_RED : TFT_DARKGREEN);
+  display.setTextSize(valid ? 3 : 2);
+  display.setTextColor(TFT_WHITE);
+  display.setTextDatum(lgfx::middle_right);
+  display.drawString(temperature, display.width() - 12, HeaderHeight / 2);
+  display.setTextDatum(lgfx::middle_left);
+  strlcpy(previousTemperature, temperature, sizeof(previousTemperature));
+  previousRed = red;
+}
+#endif
+
+void drawStatusHeader() {
+  auto& display = proxyDisplay;
+  display.fillScreen(TFT_BLACK);
+  display.fillRect(0, 0, display.width(), HeaderHeight, TFT_DARKGREEN);
+  display.setTextDatum(lgfx::middle_left);
+  display.setTextSize(2);
+  display.setTextColor(TFT_WHITE);
+  display.drawString("Greenhouse", 12, 13);
+#ifdef GREENHOUSE_CYD_PROXY
+  drawTouchButton(ButtonX, ButtonWidth, "Proxy QR");
+  drawTouchButton(display.width() - ButtonX - ButtonWidth, ButtonWidth, "Sensor QR");
+#endif
+}
+
+void drawSetupQr() {
+  auto& display = proxyDisplay;
+  const String qr = gh::setupWifiQr(setupWifi, qrTarget);
+  const String network = gh::setupNetworkName(setupWifi.ssid, qrTarget);
+#ifdef GREENHOUSE_CYD_PROXY
+  constexpr int Size = 152;
+#else
+  constexpr int Size = 174;
+#endif
+  display.fillScreen(TFT_BLACK);
+  display.setTextColor(TFT_WHITE);
+  display.setTextSize(2);
+  display.setTextDatum(lgfx::middle_center);
+  display.drawString(qrTarget == gh::SetupTarget::Proxy ? "Proxy setup Wi-Fi" : "Sensor setup Wi-Fi",
+                     display.width() / 2, 16);
+#ifdef GREENHOUSE_CYD_PROXY
+  const int left = (display.width() - Size) / 2;
+  constexpr int QuietZone = 12;
+  display.fillRect(left, 32, Size, Size, TFT_WHITE);
+  display.qrcode(qr.c_str(), left + QuietZone, 32 + QuietZone, Size - 2 * QuietZone, 4);
+#else
+  display.qrcode(qr.c_str(), (display.width() - Size) / 2, 32, Size, 4, true);
+#endif
+  display.setTextSize(1);
+#ifdef GREENHOUSE_CYD_PROXY
+  display.setTextDatum(lgfx::middle_left);
+  display.drawString(network, ButtonX, 191);
+  display.setTextDatum(lgfx::middle_right);
+  display.drawString(gh::SetupUrl, display.width() - ButtonX, 191);
+  drawTouchButton(ButtonX, display.width() - 2 * ButtonX, "Back");
+#else
+  display.drawString(network, display.width() / 2, 214);
+  display.setTextDatum(lgfx::middle_left);
+  display.drawString(gh::SetupUrl, 12, 229);
+  display.setTextDatum(m5gfx::middle_right);
+  display.drawString("A  Back   B  Switch", display.width() - 12, 229);
+  display.setTextDatum(m5gfx::middle_left);
+#endif
+}
+
+void updateDisplay(bool redraw = false) {
   static uint32_t lastRefresh;
   const uint32_t now = millis();
-  if (now - lastRefresh < 500) {
+  if (!redraw && now - lastRefresh < 500) {
     return;
   }
   lastRefresh = now;
 
-  auto& display = M5.Display;
+  auto& display = proxyDisplay;
   static char previousClock[16]{};
   static bool clockReported = false;
   char clock[16] = "NTP pending";
@@ -581,19 +957,38 @@ void updateDisplay() {
       clockReported = true;
     }
   }
-  if (strcmp(clock, previousClock) != 0) {
-    constexpr int ClockWidth = 152;
-    display.fillRect(display.width() - ClockWidth, 0, ClockWidth, 40, TFT_DARKGREEN);
+  if (redraw) {
+    drawStatusHeader();
+  }
+  if (redraw || strcmp(clock, previousClock) != 0) {
+#ifdef GREENHOUSE_CYD_PROXY
+    const int clockWidth = display.width() / 2;
+#else
+    const int clockWidth = display.width();
+#endif
+    display.fillRect(0, 26, clockWidth, HeaderHeight - 26, TFT_DARKGREEN);
     display.setTextSize(2);
     display.setTextColor(TFT_WHITE);
-    display.setTextDatum(m5gfx::middle_right);
-    display.drawString(clock, display.width() - 12, 20);
-    display.setTextDatum(m5gfx::middle_left);
+    display.setTextDatum(lgfx::middle_left);
+    display.drawString(clock, 12, 38);
     strlcpy(previousClock, clock, sizeof(previousClock));
   }
+#ifdef GREENHOUSE_CYD_PROXY
+  updateHeaderTemperature(now, redraw);
+#endif
 
-  static char previous[7][40]{};
-  char lines[7][40]{};
+#ifdef GREENHOUSE_CYD_PROXY
+  // Setup instructions and storage errors sit below the regular status rows.
+  constexpr int top[] = {52, 77, 171, 98, 120, 137, 188, 153};
+  constexpr int height[] = {22, 18, 16, 20, 16, 16, 12, 17};
+#else
+  constexpr int top[] = {52, 73, 94, 132, 155, 178, 204};
+  constexpr int height[] = {20, 20, 36, 22, 22, 22, 24};
+  constexpr int TemperatureSize = 4;
+#endif
+  constexpr size_t RowCount = sizeof(top) / sizeof(top[0]);
+  static char previous[RowCount][40]{};
+  char lines[RowCount][40]{};
   if (wasConnected) {
     snprintf(lines[0], sizeof(lines[0]), "IP %s", WiFi.localIP().toString().c_str());
     snprintf(lines[1], sizeof(lines[1]), "Wi-Fi %ld dBm / ch %u",
@@ -604,46 +999,166 @@ void updateDisplay() {
   } else {
     strlcpy(lines[0], "Connecting to Wi-Fi", sizeof(lines[0]));
   }
-  if (!wasConnected && apRunning) {
-    snprintf(lines[2], sizeof(lines[2]), "Wi-Fi key %s", setupWifiPassword.c_str());
+#ifdef GREENHOUSE_CYD_PROXY
+  if (!gh::validSetupWifi(setupWifi) || strcmp(setupWifi.key, gh::DefaultSetupWifiPassword) == 0) {
+    snprintf(lines[2], sizeof(lines[2]), "Setup Wi-Fi %s", gh::DefaultSetupWifiPassword);
+  } else if (apRunning) {
+    strlcpy(lines[2], "Scan setup QR", sizeof(lines[2]));
+  }
+#else
+  if (apRunning) {
+    if (!gh::validSetupWifi(setupWifi) || strcmp(setupWifi.key, gh::DefaultSetupWifiPassword) == 0) {
+      snprintf(lines[2], sizeof(lines[2]), "Wi-Fi key %s", gh::DefaultSetupWifiPassword);
+    } else {
+      strlcpy(lines[2], "Scan setup QR", sizeof(lines[2]));
+    }
   } else if (haveLiveReading && gh::validTemperature(latestLive.probe)) {
     snprintf(lines[2], sizeof(lines[2]), "%.2f C", latestLive.probe / 100.0);
   } else {
     strlcpy(lines[2], haveLiveReading ? "No probe" : "No reading", sizeof(lines[2]));
   }
-  strlcpy(lines[3], sensorStatus(), sizeof(lines[3]));
-  if (!offline.active && gh::validRssi(coreRssi)) {
-    snprintf(lines[4], sizeof(lines[4]), "ESP-NOW Core2 RX %d dBm", coreRssi);
+#endif
+  const char* alarm = temperatureAlarm();
+  if (*alarm) {
+    snprintf(lines[3], sizeof(lines[3]), "%s / %s", sensorStatus(), alarm);
   } else {
-    strlcpy(lines[4], "ESP-NOW Core2 RX --", sizeof(lines[4]));
+    strlcpy(lines[3], sensorStatus(), sizeof(lines[3]));
+  }
+  if (!offline.active && gh::validRssi(coreRssi)) {
+    snprintf(lines[4], sizeof(lines[4]), "ESP-NOW Proxy RX %d dBm", coreRssi);
+  } else {
+    strlcpy(lines[4], "ESP-NOW Proxy RX --", sizeof(lines[4]));
   }
   if (!offline.active && gh::validRssi(sensorRssi)) {
     snprintf(lines[5], sizeof(lines[5]), "ESP-NOW Sensor RX %d dBm", sensorRssi);
   } else {
     strlcpy(lines[5], "ESP-NOW Sensor RX --", sizeof(lines[5]));
   }
-  if (history.writable()) {
-    snprintf(lines[6], sizeof(lines[6]), "%u readings saved", static_cast<unsigned>(history.size()));
-  } else {
+  if (!history.writable()) {
     strlcpy(lines[6], "History storage unavailable", sizeof(lines[6]));
   }
+#ifdef GREENHOUSE_CYD_PROXY
+  if (haveLiveReading && latestLive.batteryMv) {
+    snprintf(lines[7], sizeof(lines[7]), "Sensor battery %.2f V", latestLive.batteryMv / 1000.0);
+  } else {
+    strlcpy(lines[7], "Sensor battery -- V", sizeof(lines[7]));
+  }
+#else
+  else {
+    snprintf(lines[6], sizeof(lines[6]), "%u readings saved", static_cast<unsigned>(history.size()));
+  }
+#endif
 
-  constexpr int top[] = {43, 66, 88, 128, 154, 180, 210};
-  constexpr int height[] = {21, 21, 38, 22, 22, 22, 22};
-  for (size_t index = 0; index < sizeof(lines) / sizeof(lines[0]); ++index) {
-    if (strcmp(lines[index], previous[index]) == 0) {
+  for (size_t index = 0; index < RowCount; ++index) {
+    if (!redraw && strcmp(lines[index], previous[index]) == 0) {
       continue;
     }
-    display.setTextSize(index == 2 ? 4 : 2);
+    const bool secondary = index == 1 || (index >= 4 && index <= 6);
+#ifdef GREENHOUSE_CYD_PROXY
+    const bool smallText = secondary && (index != 1 || wasConnected);
+    display.setTextSize(smallText ? 1 : 2);
+#else
+    display.setTextSize(index == 2 ? TemperatureSize : 2);
+#endif
     if (display.textWidth(lines[index]) > display.width() - 24) {
       display.setTextSize(1);
     }
-    display.setTextColor(index == 1 || index >= 4 ? TFT_LIGHTGREY : TFT_WHITE);
+    display.setTextColor(index == 3 && *alarm ? TFT_RED : secondary ? TFT_LIGHTGREY : TFT_WHITE);
     display.fillRect(0, top[index], display.width(), height[index], TFT_BLACK);
     display.drawString(lines[index], 12, top[index] + height[index] / 2);
+#ifndef GREENHOUSE_CYD_PROXY
+    if (index == 6 && gh::validSetupWifi(setupWifi)) {
+      display.setTextSize(1);
+      display.setTextDatum(m5gfx::middle_right);
+      display.drawString("A  Setup QR", display.width() - 12, top[index] + height[index] / 2);
+      display.setTextDatum(m5gfx::middle_left);
+    }
+#endif
     strlcpy(previous[index], lines[index], sizeof(previous[index]));
   }
 }
+
+#ifdef GREENHOUSE_CYD_PROXY
+bool restoreFactorySettings(bool requested) {
+  Preferences reset;
+  if (!settingsStorage || !reset.begin("ghreset", false, "ghsettings")) {
+    return false;
+  }
+  const bool pending = reset.isKey("pending");
+  if (!pending && !requested) {
+    return true;
+  }
+  if (!pending && !reset.putBool("pending", true)) {
+    return false;
+  }
+  return radioSettings.resetToDefaults() && preferences.clear() && reset.remove("pending");
+}
+
+void serviceFactoryReset() {
+  if (resetWindowClosed) {
+    return;
+  }
+  const uint32_t now = millis();
+  if (digitalRead(FactoryResetPin) == HIGH) {
+    resetButtonHeld = false;
+  } else if (!resetButtonHeld && now - startupAt < FactoryResetWindow) {
+    resetButtonHeld = true;
+    resetPressedAt = now;
+  }
+  if (!resetButtonHeld) {
+    resetWindowClosed = now - startupAt >= FactoryResetWindow;
+    return;
+  }
+  if (now - resetPressedAt >= FactoryResetHold) {
+    resetWindowClosed = true;
+    if (restoreFactorySettings(true)) {
+      Serial.println("Proxy settings restored to defaults");
+      Serial.flush();
+      ESP.restart();
+    } else {
+      Serial.println("Could not complete the proxy settings reset");
+    }
+  }
+}
+
+void serviceDisplay() {
+  const uint32_t now = millis();
+  int x, y;
+  if (proxyDisplay.readTap(x, y)) {
+    lastScreenTouch = now;
+    if (!screenAwake) {
+      screenAwake = true;
+      if (qrVisible) {
+        drawSetupQr();
+      } else {
+        updateDisplay(true);
+      }
+      proxyDisplay.setBrightness(ScreenBrightness);
+    } else if (qrVisible && y >= ButtonY) {
+      // The Back button spans the QR footer, including the bottom margin.
+      qrVisible = false;
+      updateDisplay(true);
+    } else if (!qrVisible && y >= ButtonY && y < ButtonY + ButtonHeight && gh::validSetupWifi(setupWifi)) {
+      const int right = proxyDisplay.width() - ButtonX - ButtonWidth;
+      const bool proxy = x >= ButtonX && x < ButtonX + ButtonWidth;
+      const bool sensor = x >= right && x < right + ButtonWidth;
+      if (proxy || sensor) {
+        qrTarget = proxy ? gh::SetupTarget::Proxy : gh::SetupTarget::Sensor;
+        qrVisible = true;
+        drawSetupQr();
+        Serial.println(proxy ? "Proxy setup QR selected" : "Sensor setup QR selected");
+      }
+    }
+  }
+  if (screenAwake && now - lastScreenTouch >= ScreenTimeout) {
+    proxyDisplay.setBrightness(0);
+    screenAwake = false;
+  }
+  if (screenAwake && !qrVisible) {
+    updateDisplay();
+  }
+}
+#endif
 
 void sendHistory() {
   if (!authorize()) {
@@ -657,9 +1172,10 @@ void sendHistory() {
   }
   char start[256];
   snprintf(start, sizeof(start),
-           "{\"sensor\":\"%s\",\"storage\":%s,\"clock\":%s,\"latest\":%s,\"interval\":%u,\"rows\":[",
-           sensorStatus(), history.writable() ? "true" : "false", gh::unixTime() ? "true" : "false",
-           latest, radioSettings.interval());
+           "{\"sensor\":\"%s\",\"alarm\":\"%s\",\"storage\":%s,\"clock\":%s,\"latest\":%s,"
+           "\"batteryMv\":%u,\"interval\":%u,\"rows\":[",
+           sensorStatus(), temperatureAlarm(), history.writable() ? "true" : "false", gh::unixTime() ? "true" : "false",
+           latest, static_cast<unsigned>(haveLiveReading ? latestLive.batteryMv : 0), radioSettings.interval());
   web.sendContent(start);
   String chunk;
   chunk.reserve(768);
@@ -679,25 +1195,51 @@ void sendHistory() {
   web.sendContent("");
 }
 
+void showDashboard() {
+  if (authorize()) {
+    sendDashboard(web);
+  }
+}
+
 void startWeb() {
   web.on("/", HTTP_GET, [] {
-    if (authorize()) {
-      sendDashboard(web);
+    if (viaSetupWifi()) {
+      gh::sendSetupHome(web, "Greenhouse proxy setup");
+    } else {
+      showDashboard();
+    }
+  });
+  web.on("/history", HTTP_GET, showDashboard);
+  web.onNotFound([] {
+    if (viaSetupWifi() && (web.method() == HTTP_GET || web.method() == HTTP_HEAD)) {
+      gh::redirectToSetup(web);
+    } else {
+      web.send(404, "text/plain", "Page not found.");
     }
   });
   web.on("/api/history", HTTP_GET, sendHistory);
   web.on("/settings", HTTP_GET, [] {
     if (authorize()) {
+#ifdef GREENHOUSE_CYD_PROXY
+      const auto* led = &temperatureLedSettings;
+#else
+      const TemperatureLedSettings* led = nullptr;
+#endif
       web.send(200, "text/html; charset=utf-8",
                settingsPage(csrf, settings.ssid, settings.wifiPassword[0] != 0, settings.pushToken,
-                            settings.pushUser, settings.frostThreshold, settings.frostAlert,
-                            settings.offlineAlert, pushStatus, radioSettings.interval(),
-                            radioSettings.paired(), pairing.status()));
+                            settings.pushUser, settings.lowerLimit, settings.upperLimit, settings.lowerAlert,
+                            settings.upperAlert, settings.offlineAlert, pushStatus, radioSettings.interval(),
+                            radioSettings.paired(), pairing.status(), led));
     }
   });
   web.on("/settings/wifi", HTTP_POST, saveWifi);
+  web.on("/settings/setup-wifi", HTTP_POST, saveSetupWifiPassword);
   web.on("/settings/password", HTTP_POST, saveWebPassword);
   web.on("/settings/pushover", HTTP_POST, savePush);
+  web.on("/settings/temperature", HTTP_POST, saveTemperatureLimits);
+#ifdef GREENHOUSE_CYD_PROXY
+  web.on("/settings/alarm-led", HTTP_POST, saveTemperatureLedSettings);
+#endif
   web.on("/settings/test", HTTP_POST, testPush);
   web.on("/settings/sampling", HTTP_POST, saveSampling);
   web.on("/settings/radio", HTTP_POST, saveRadioPassword);
@@ -711,6 +1253,16 @@ void setup() {
   setenv("TZ", CentralEurope, 1);
   tzset();
   sntp_set_time_sync_notification_cb([](timeval*) { ntpSynchronized = true; });
+#ifdef GREENHOUSE_CYD_PROXY
+  beginTemperatureLed();
+  startupAt = millis();
+  pinMode(FactoryResetPin, INPUT_PULLUP);
+  resetButtonHeld = digitalRead(FactoryResetPin) == LOW;
+  resetPressedAt = startupAt;
+  proxyDisplay.beginDisplay();
+  lastScreenTouch = millis();
+  Serial.printf("CYD display %d x %d, CST820 touch\n", proxyDisplay.width(), proxyDisplay.height());
+#else
   auto config = M5.config();
   config.internal_imu = false;
   config.internal_rtc = false;
@@ -720,12 +1272,8 @@ void setup() {
   M5.begin(config);
   M5.Display.setRotation(1);
   M5.Display.setBrightness(72);
-  M5.Display.fillScreen(TFT_BLACK);
-  M5.Display.fillRect(0, 0, M5.Display.width(), 40, TFT_DARKGREEN);
-  M5.Display.setTextDatum(m5gfx::middle_left);
-  M5.Display.setTextSize(2);
-  M5.Display.setTextColor(TFT_WHITE);
-  M5.Display.drawString("Greenhouse", 12, 20);
+#endif
+  drawStatusHeader();
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
@@ -737,37 +1285,50 @@ void setup() {
   uint8_t mac[6]{};
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
   radioSettings.begin("Gateway", "ghsettings");
+  settingsStorage = preferences.begin("greenhouse", false, "ghsettings");
+#ifdef GREENHOUSE_CYD_PROXY
+  if (settingsStorage && !restoreFactorySettings(false)) {
+    Serial.println("Could not finish a pending proxy settings reset");
+  }
+#endif
   activeInterval = radioSettings.interval();
   if (!radioSettings.paired()) {
     Serial.println("ESP-NOW unpaired. Open Sensor pairing in Settings.");
   }
-  char ap[24];
-  snprintf(ap, sizeof(ap), "Greenhouse-%02X%02X%02X", mac[3], mac[4], mac[5]);
-  apName = ap;
+  snprintf(installationName, sizeof(installationName), "Greenhouse-%02X%02X%02X", mac[3], mac[4], mac[5]);
   gatewaySession = esp_random();
   csrf = randomHex(16);
 
-  settingsStorage = preferences.begin("greenhouse", false, "ghsettings");
-  settings.frostThreshold = 200;
+  settings.lowerLimit = 200;
+  settings.upperLimit = DefaultUpperLimit;
   if (settingsStorage) {
-    if (preferences.getBytesLength("config") == sizeof(settings)) {
-      preferences.getBytes("config", &settings, sizeof(settings));
-    }
-    // Keep the installed recovery Wi-Fi key and the original LAN login.
-    setupWifiPassword = preferences.getString("admin", "");
-    if (setupWifiPassword.isEmpty()) {
-      const String password = randomHex(12);
-      if (preferences.putString("admin", password) == password.length()) {
-        setupWifiPassword = password;
+    const size_t size = preferences.getType("config") == PT_BLOB ? preferences.getBytesLength("config") : 0;
+    if (size == LegacySettingsSize || size == sizeof(settings)) {
+      preferences.getBytes("config", &settings, size);
+      if (size == LegacySettingsSize) {
+        settings.upperLimit = max<int16_t>(DefaultUpperLimit, settings.lowerLimit + 100);
       }
     }
     webPassword = preferences.getString(gh::WebPasswordKey, "");
+#ifdef GREENHOUSE_CYD_PROXY
+    TemperatureLedSettings savedLed;
+    if (preferences.getType(TemperatureLedKey) == PT_BLOB &&
+        preferences.getBytesLength(TemperatureLedKey) == sizeof(savedLed) &&
+        preferences.getBytes(TemperatureLedKey, &savedLed, sizeof(savedLed)) == sizeof(savedLed) &&
+        validTemperatureLedSettings(savedLed)) {
+      temperatureLedSettings = savedLed;
+    }
+#endif
   }
-  if (setupWifiPassword.isEmpty()) {
-    Serial.println("Could not load or store the setup password");
-  } else {
-    Serial.printf("Setup Wi-Fi %s; Wi-Fi key %s\n", apName.c_str(), setupWifiPassword.c_str());
+  if (!gh::validSetupWifi(setupWifi)) {
+    gh::SetupWifi generated{};
+    strlcpy(generated.ssid, installationName, sizeof(generated.ssid));
+    strlcpy(generated.key, gh::DefaultSetupWifiPassword, sizeof(generated.key));
+    if (!radioSettings.setSetupWifi(generated)) {
+      Serial.println("Could not store the default setup Wi-Fi profile");
+    }
   }
+  apName = gh::setupNetworkName(gh::validSetupWifi(setupWifi) ? setupWifi.ssid : installationName, gh::SetupTarget::Proxy);
   Serial.printf("PSRAM: %u bytes\n", ESP.getPsramSize());
   if (!history.begin()) {
     Serial.println("Could not open history storage");
@@ -789,11 +1350,33 @@ void setup() {
 }
 
 void loop() {
+#ifdef GREENHOUSE_CYD_PROXY
+  serviceFactoryReset();
+#endif
   if (radioSettings.pollSerial()) {
     Serial.flush();
     ESP.restart();
   }
   serviceWifi();
+  if (applySetupWifi && millis() - setupWifiChangedAt >= 400) {
+    applySetupWifi = false;
+    if (apRunning) {
+      setupDns.stop();
+      WiFi.softAPdisconnect(true);
+      apRunning = false;
+      startAccessPoint();
+    }
+    if (qrVisible
+#ifdef GREENHOUSE_CYD_PROXY
+        && screenAwake
+#endif
+    ) {
+      drawSetupQr();
+    }
+  }
+  if (apRunning) {
+    setupDns.processNextRequest();
+  }
   char code[MaxPairingCodeLength + 1]{};
   if (radioSettings.takePairingCode(code)) {
     Serial.println(pairing.arm(radio, code) ? "Pairing window open" : "Could not open pairing window");
@@ -805,6 +1388,25 @@ void loop() {
   serviceRadio();
   web.handleClient();
   servicePushover();
-  updateDisplay();
+#ifdef GREENHOUSE_CYD_PROXY
+  serviceTemperatureLed();
+  serviceDisplay();
+#else
+  M5.update();
+  if (M5.BtnA.wasPressed() && gh::validSetupWifi(setupWifi)) {
+    qrVisible = !qrVisible;
+    if (qrVisible) {
+      qrTarget = wasConnected ? gh::SetupTarget::Sensor : gh::SetupTarget::Proxy;
+      drawSetupQr();
+    } else {
+      updateDisplay(true);
+    }
+  } else if (qrVisible && M5.BtnB.wasPressed()) {
+    qrTarget = qrTarget == gh::SetupTarget::Proxy ? gh::SetupTarget::Sensor : gh::SetupTarget::Proxy;
+    drawSetupQr();
+  } else if (!qrVisible) {
+    updateDisplay();
+  }
+#endif
   delay(2);
 }

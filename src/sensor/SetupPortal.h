@@ -1,5 +1,8 @@
 #pragma once
 
 #include "SecureRadio.h"
+#include <IPAddress.h>
 
-void runSensorSetup(RadioSettings& settings, SecureRadio& radio, uint8_t& channel);
+using SetupStatus = void (*)(const char* network, IPAddress address, bool defaultWifiPassword);
+
+void runSensorSetup(RadioSettings& settings, SecureRadio& radio, uint8_t& channel, SetupStatus status = nullptr);
