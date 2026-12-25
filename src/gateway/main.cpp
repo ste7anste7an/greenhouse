@@ -1,10 +1,21 @@
 #include <Arduino.h>
 #include <DNSServer.h>
-#ifdef GREENHOUSE_CYD_PROXY
+#if !defined(GREENHOUSE_ZIGBEE_SENSOR) && !defined(GREENHOUSE_LOCAL_PROBE) && \
+    !defined(GREENHOUSE_ESP32_PROXY)
+#define GREENHOUSE_PROXY_DISPLAY
+#endif
+#if defined(GREENHOUSE_CYD_PROXY) || defined(GREENHOUSE_WROVER_PROXY)
+#define GREENHOUSE_TOUCH_PROXY
+#endif
+#ifdef GREENHOUSE_TOUCH_PROXY
+#ifdef GREENHOUSE_WROVER_PROXY
+#include <esp32-hal-rgb-led.h>
+#else
 #include <driver/gpio.h>
 #include <driver/ledc.h>
+#endif
 #include "CydDisplay.h"
-#elif !defined(GREENHOUSE_ZIGBEE_SENSOR)
+#elif defined(GREENHOUSE_PROXY_DISPLAY)
 #include <M5Unified.h>
 #endif
 #include <Preferences.h>
@@ -17,19 +28,36 @@
 #include <math.h>
 #include <mbedtls/platform_util.h>
 
+#include "FirmwareUpdate.h"
 #include "Greenhouse.h"
 #include "History.h"
 #include "Pages.h"
 #include "RadioSettings.h"
-#if !defined(GREENHOUSE_BLE_SENSOR) && !defined(GREENHOUSE_ZIGBEE_SENSOR)
+#if !defined(GREENHOUSE_BLE_SENSOR) && !defined(GREENHOUSE_ZIGBEE_SENSOR) && \
+    !defined(GREENHOUSE_LOCAL_PROBE) && !defined(GREENHOUSE_UART_ZIGBEE)
 #define GREENHOUSE_ESPNOW_SENSOR
 #include "PairingSetup.h"
 #include "SecureRadio.h"
 #endif
 #include "Pushover.h"
+#if !defined(GREENHOUSE_ZIGBEE_SENSOR) && !defined(GREENHOUSE_DISABLE_WEB_LOGIN)
+#define GREENHOUSE_WEB_LOGIN
 #include "WebLogin.h"
+#endif
+#if defined(GREENHOUSE_FIXED_WIFI) || (defined(GREENHOUSE_ESP32_PROXY) && __has_include("Esp32Wifi.local.h"))
+#include "Esp32Wifi.local.h"
+#define GREENHOUSE_WIFI_DEFAULTS
+#elif defined(GREENHOUSE_WROVER_PROXY) && __has_include("WroverWifi.local.h")
+#include "WroverWifi.local.h"
+#define GREENHOUSE_WIFI_DEFAULTS
+#endif
 #ifdef GREENHOUSE_BLE_SENSOR
 #include "BleThermometers.h"
+#elif defined(GREENHOUSE_LOCAL_PROBE)
+#include "TtgoWifiSensor.h"
+#elif defined(GREENHOUSE_UART_ZIGBEE)
+#include <driver/uart.h>
+#include "ZigbeeUart.h"
 #elif defined(GREENHOUSE_ZIGBEE_SENSOR)
 #include <ESPmDNS.h>
 #include "ZigbeeThermometer.h"
@@ -52,10 +80,15 @@ constexpr wifi_ps_type_t WifiPowerSave = WIFI_PS_MIN_MODEM;
 constexpr wifi_ps_type_t WifiPowerSave = WIFI_PS_NONE;
 #endif
 constexpr uint32_t RadioSessionTimeout = 7000;
-#ifndef GREENHOUSE_ZIGBEE_SENSOR
+#ifdef GREENHOUSE_WEB_LOGIN
 constexpr char Realm[] = "Greenhouse";
 #endif
 constexpr char CentralEurope[] = "CET-1CEST,M3.5.0,M10.5.0/3";
+#ifdef GREENHOUSE_LOCAL_PROBE
+constexpr gh::SetupTarget GatewaySetupTarget = gh::SetupTarget::Sensor;
+#else
+constexpr gh::SetupTarget GatewaySetupTarget = gh::SetupTarget::Proxy;
+#endif
 
 struct Settings {
   char ssid[33];
@@ -80,7 +113,7 @@ struct Alarm {
 };
 
 Preferences preferences;
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
 CydDisplay proxyDisplay;
 constexpr int ButtonX = 12;
 constexpr int ButtonY = 201;
@@ -91,6 +124,7 @@ constexpr uint32_t FactoryResetWindow = 3000;
 constexpr uint32_t FactoryResetHold = 2500;
 constexpr uint32_t ScreenTimeout = 10000;
 constexpr uint8_t ScreenBrightness = 128;
+#ifdef GREENHOUSE_CYD_PROXY
 struct RgbChannel {
   gpio_num_t pin;
   ledc_channel_t channel;
@@ -104,18 +138,21 @@ constexpr RgbChannel RgbChannels[] = {
 // Keep the RGB PWM on a separate timer bank from the LCD backlight.
 constexpr ledc_mode_t LedPwmMode = LEDC_LOW_SPEED_MODE;
 constexpr ledc_timer_t LedPwmTimer = LEDC_TIMER_0;
-constexpr uint64_t LedFlashDurationUs = 200000;
+esp_timer_handle_t ledOffTimer;
+#else
+constexpr uint8_t NeoPixelPin = 25;
+#endif
+constexpr uint32_t LedFlashDurationMs = 200;
 constexpr char TemperatureLedKey[] = "alarmLed";
 TemperatureLedSettings temperatureLedSettings;
 static_assert(sizeof(TemperatureLedSettings) == 8, "Alarm LED settings layout changed");
-esp_timer_handle_t ledOffTimer;
 uint32_t startupAt;
 uint32_t resetPressedAt;
 bool resetButtonHeld;
 bool resetWindowClosed;
 uint32_t lastScreenTouch;
 bool screenAwake = true;
-#elif !defined(GREENHOUSE_ZIGBEE_SENSOR)
+#elif defined(GREENHOUSE_PROXY_DISPLAY)
 auto& proxyDisplay = M5.Display;
 #endif
 WebServer web(80);
@@ -135,6 +172,32 @@ uint16_t bleSequence;
 uint32_t lastBleLog;
 bool haveBleLog;
 uint16_t bleHumidity = gh::InvalidHumidity;
+#elif defined(GREENHOUSE_UART_ZIGBEE)
+constexpr uart_port_t FireBeetleUart = UART_NUM_1;
+#ifdef GREENHOUSE_CORE2_UART_PROXY
+constexpr int FireBeetleRxPin = 32;  // Core2 Port A SDA
+constexpr int FireBeetleTxPin = 33;  // Core2 Port A SCL
+#else
+constexpr int FireBeetleRxPin = 22;
+constexpr int FireBeetleTxPin = UART_PIN_NO_CHANGE;
+#endif
+constexpr uint32_t ZigbeeUartSettleMs = 2000;
+bool fireBeetleUartReady;
+bool fireBeetleHeard;
+uint32_t lastFireBeetleFrame;
+uint32_t lastRemoteReport;
+bool remoteReportReceived;
+int16_t remoteTemperature = gh::InvalidTemperature;
+uint16_t remoteHumidity = UINT16_MAX;
+uint32_t lastRemoteHumidity;
+uint16_t remoteSequence;
+bool remoteLogPending;
+uint32_t remoteLogPendingAt;
+bool remoteHistoryLogged;
+uint32_t lastRemoteLog;
+#elif defined(GREENHOUSE_LOCAL_PROBE)
+bool forceSetupWifi;
+uint16_t localSequence;
 #else
 constexpr char ZigbeeAddressKey[] = "zigbeeSensor";
 constexpr uint32_t ZigbeeLogSettleMs = 2000;
@@ -155,7 +218,7 @@ constexpr uint32_t ZigbeeUsbStartupTimeout = 30000;
 Settings settings{};
 char installationName[sizeof(gh::SetupWifi::ssid)];
 const gh::SetupWifi& setupWifi = radioSettings.setupWifi();
-#ifndef GREENHOUSE_ZIGBEE_SENSOR
+#ifdef GREENHOUSE_WEB_LOGIN
 String webPassword;
 #endif
 String csrf;
@@ -171,7 +234,7 @@ uint16_t activeInterval = gh::Interval;
 int8_t sensorRssi = gh::UnknownRssi;
 #endif
 bool apRunning;
-#ifndef GREENHOUSE_ZIGBEE_SENSOR
+#if defined(GREENHOUSE_PROXY_DISPLAY)
 bool qrVisible;
 gh::SetupTarget qrTarget = gh::SetupTarget::Proxy;
 #endif
@@ -196,11 +259,49 @@ Alarm offline;
 Alarm lowTemperature;
 Alarm highTemperature;
 int16_t lastValidProbe = gh::InvalidTemperature;
-#ifndef GREENHOUSE_ZIGBEE_SENSOR
+#if defined(GREENHOUSE_ESPNOW_SENSOR) || defined(GREENHOUSE_BLE_SENSOR)
 int8_t coreRssi = gh::UnknownRssi;
 #endif
 Reading latestLive{};
 bool haveLiveReading;
+
+#if defined(GREENHOUSE_BLE_SENSOR) || defined(GREENHOUSE_LOCAL_PROBE)
+constexpr size_t PendingHistoryCapacity = 8;
+constexpr uint32_t HistoryRetryMs = 2000;
+Reading pendingHistory[PendingHistoryCapacity];
+size_t pendingHistoryStart;
+size_t pendingHistoryCount;
+uint32_t lastHistoryAttempt;
+uint32_t historyWriteFailures;
+uint32_t droppedHistorySamples;
+bool historyRetryPending;
+
+void queueHistoryReading(Reading reading) {
+  reading.setWifiRssi(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : gh::UnknownRssi);
+  if (pendingHistoryCount == PendingHistoryCapacity) {
+    pendingHistoryStart = (pendingHistoryStart + 1) % PendingHistoryCapacity;
+    --pendingHistoryCount;
+    ++droppedHistorySamples;
+  }
+  pendingHistory[(pendingHistoryStart + pendingHistoryCount) % PendingHistoryCapacity] = reading;
+  ++pendingHistoryCount;
+}
+
+void servicePendingHistory() {
+  const uint32_t now = millis();
+  if (!pendingHistoryCount || (historyRetryPending && now - lastHistoryAttempt < HistoryRetryMs)) {
+    return;
+  }
+  lastHistoryAttempt = now;
+  historyRetryPending = !history.append(pendingHistory[pendingHistoryStart]);
+  if (historyRetryPending) {
+    ++historyWriteFailures;
+    return;
+  }
+  pendingHistoryStart = (pendingHistoryStart + 1) % PendingHistoryCapacity;
+  --pendingHistoryCount;
+}
+#endif
 
 String randomHex(unsigned bytes) {
   String result;
@@ -212,6 +313,24 @@ String randomHex(unsigned bytes) {
   }
   return result;
 }
+
+#ifndef GREENHOUSE_ZIGBEE_SENSOR
+void formatDisplayClock(char (&clock)[16]) {
+  static bool clockReported;
+  const time_t seconds = gh::unixTime();
+  struct tm local{};
+  if (!seconds || !localtime_r(&seconds, &local)) {
+    return;
+  }
+  strftime(clock, sizeof(clock), "%H:%M:%S", &local);
+  if (ntpSynchronized.load() && !clockReported) {
+    char timeWithZone[24];
+    strftime(timeWithZone, sizeof(timeWithZone), "%H:%M:%S %Z", &local);
+    Serial.printf("NTP synchronized: %s\n", timeWithZone);
+    clockReported = true;
+  }
+}
+#endif
 
 uint8_t currentChannel() {
   uint8_t channel = 0;
@@ -245,7 +364,11 @@ void startAccessPoint() {
     return;
   }
 #endif
+#ifdef GREENHOUSE_FIXED_WIFI
+  const char* key = gh::DefaultSetupWifiPassword;
+#else
   const char* key = gh::validSetupWifi(setupWifi) ? setupWifi.key : gh::DefaultSetupWifiPassword;
+#endif
   apRunning = WiFi.softAP(apName.c_str(), key, lastWifiChannel);
   if (apRunning) {
     setupDns.setTTL(0);
@@ -256,12 +379,104 @@ void startAccessPoint() {
   }
 }
 
+#ifdef GREENHOUSE_FIXED_WIFI
+int64_t wifiRssiLogStartsAt;
+
+bool wifiRssiLogReady() {
+  return wifiRssiLogStartsAt && esp_timer_get_time() >= wifiRssiLogStartsAt;
+}
+
+int32_t scanForWifi(uint8_t (&selectedBssid)[6]) {
+  Serial.println("Scanning for nearby 2.4 GHz Wi-Fi networks...");
+  const int16_t count = WiFi.scanNetworks(false, true);
+  int32_t selectedChannel = 0;
+  int32_t strongestRssi = INT32_MIN;
+  if (count < 0) {
+    Serial.printf("Wi-Fi scan failed (%d)\r\n", count);
+  } else {
+    Serial.printf("Wi-Fi networks found: %d\r\n", count);
+    for (int16_t index = 0; index < count; ++index) {
+      const String ssid = WiFi.SSID(index);
+      const String bssidText = WiFi.BSSIDstr(index);
+      const int32_t channel = WiFi.channel(index);
+      const int32_t rssi = WiFi.RSSI(index);
+      Serial.printf("  %s | %s | ch %ld | %ld dBm\r\n",
+                    ssid.isEmpty() ? "(hidden)" : ssid.c_str(), bssidText.c_str(),
+                    static_cast<long>(channel), static_cast<long>(rssi));
+      const uint8_t* bssid = WiFi.BSSID(index);
+      if (ssid == settings.ssid && bssid && rssi > strongestRssi) {
+        memcpy(selectedBssid, bssid, sizeof(selectedBssid));
+        selectedChannel = channel;
+        strongestRssi = rssi;
+      }
+    }
+  }
+  WiFi.scanDelete();
+  if (selectedChannel) {
+    Serial.printf("Selected %s at %02X:%02X:%02X:%02X:%02X:%02X | ch %ld | %ld dBm\r\n",
+                  settings.ssid, selectedBssid[0], selectedBssid[1], selectedBssid[2],
+                  selectedBssid[3], selectedBssid[4], selectedBssid[5],
+                  static_cast<long>(selectedChannel), static_cast<long>(strongestRssi));
+  } else {
+    Serial.printf("No access point found for %s\r\n", settings.ssid);
+  }
+  if (!wifiRssiLogStartsAt) {
+    constexpr int64_t StartupRssiDelayUs = 15LL * 1000000;
+    wifiRssiLogStartsAt = esp_timer_get_time() + StartupRssiDelayUs;
+  }
+  return selectedChannel;
+}
+
+void formatSerialTimestamp(char (&timestamp)[40], bool clockReady) {
+  const time_t seconds = gh::unixTime();
+  struct tm local{};
+  if (clockReady && seconds && localtime_r(&seconds, &local)) {
+    strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S %Z", &local);
+  }
+  if (!timestamp[0]) {
+    snprintf(timestamp, sizeof(timestamp), "uptime %lld s",
+             static_cast<long long>(esp_timer_get_time() / 1000000));
+  }
+}
+
+void logConnectedAccessPoint(uint32_t now) {
+  constexpr uint32_t LogInterval = 5000;
+  static uint32_t lastLog;
+  if (!wifiRssiLogReady() || (wasConnected && now - lastLog < LogInterval)) {
+    return;
+  }
+  lastLog = now;
+
+  char timestamp[40]{};
+  formatSerialTimestamp(timestamp, ntpSynchronized.load());
+  Serial.printf("[%s] Wi-Fi AP %s | RSSI %ld dBm\r\n",
+                timestamp, WiFi.BSSIDstr().c_str(), static_cast<long>(WiFi.RSSI()));
+}
+#endif
+
 void connectWifi() {
   WiFi.disconnect();
+#ifdef GREENHOUSE_FIXED_WIFI
+  uint8_t selectedBssid[6]{};
+  const int32_t channel = scanForWifi(selectedBssid);
+#endif
   attemptStarted = lastAttempt = millis();
   connecting = settings.ssid[0];
+#ifdef GREENHOUSE_FIXED_WIFI
+  connecting = channel != 0;
+#endif
+#ifdef GREENHOUSE_LOCAL_PROBE
+  connecting = connecting && !forceSetupWifi;
+#endif
   if (connecting) {
+#ifdef GREENHOUSE_ESP32_PROXY
+    Serial.printf("Connecting to Wi-Fi: %s\r\n", settings.ssid);
+#endif
+#ifdef GREENHOUSE_FIXED_WIFI
+    WiFi.begin(settings.ssid, settings.wifiPassword, channel, selectedBssid);
+#else
     WiFi.begin(settings.ssid, settings.wifiPassword);
+#endif
   } else {
     startAccessPoint();
     startRadio();
@@ -282,6 +497,12 @@ void serviceWifi() {
     wasConnected = false;
     connectWifi();
   }
+#ifdef GREENHOUSE_LOCAL_PROBE
+  if (forceSetupWifi) {
+    startAccessPoint();
+    return;
+  }
+#endif
   const bool connected = WiFi.status() == WL_CONNECTED;
   const uint32_t now = millis();
   if (connected) {
@@ -304,6 +525,9 @@ void serviceWifi() {
       startRadio();
     }
     lastWifiChannel = currentChannel();
+#ifdef GREENHOUSE_FIXED_WIFI
+    logConnectedAccessPoint(now);
+#endif
   } else {
     if (connecting && now - attemptStarted >= ConnectTimeout) {
       WiFi.disconnect();
@@ -477,7 +701,82 @@ bool bleConfigured() {
   return memcmp(bleAddress, NoBleAddress, sizeof(bleAddress)) != 0;
 }
 
+#ifdef GREENHOUSE_FIXED_WIFI
+void logBleUnavailable(uint32_t now) {
+  constexpr uint32_t LogInterval = 60000;
+  constexpr uint32_t ScanWarmup = 10000;
+  static uint32_t lastCheck = ScanWarmup - LogInterval;
+  if (now - lastCheck < LogInterval) {
+    return;
+  }
+  lastCheck = now;
+
+  const char* status = "No Bluetooth thermometer detected";
+  if (gh::bleScanState() != gh::BleScanState::Scanning) {
+    status = "Bluetooth scan unavailable";
+  } else if (bleConfigured()) {
+    status = "Selected Bluetooth thermometer not detected";
+    gh::BleThermometer device;
+    if (gh::readBleThermometer(bleAddress, device)) {
+      const uint32_t observedAt = millis();
+      if (gh::validTemperature(device.temperature) && observedAt - device.temperatureAt < BleReadingTimeout) {
+        return;
+      }
+      if (observedAt - device.seenAt < BleReadingTimeout) {
+        status = "Selected Bluetooth thermometer has no recent temperature reading";
+      }
+    }
+  } else {
+    gh::BleThermometer devices[gh::BleDiscoveryCapacity];
+    gh::nearbyBleThermometers(devices);
+    const uint32_t observedAt = millis();
+    for (const auto& device : devices) {
+      if (device.detected && observedAt - device.seenAt < BleReadingTimeout) {
+        status = "No Bluetooth thermometer selected";
+        break;
+      }
+    }
+  }
+
+  char timestamp[40]{};
+  formatSerialTimestamp(timestamp, ntpSynchronized.load());
+  if (wasConnected && wifiRssiLogReady()) {
+    Serial.printf("[%s] %s | Wi-Fi AP %s | RSSI %ld dBm\r\n",
+                  timestamp, status, WiFi.BSSIDstr().c_str(), static_cast<long>(WiFi.RSSI()));
+  } else if (wasConnected) {
+    Serial.printf("[%s] %s\r\n", timestamp, status);
+  } else {
+    Serial.printf("[%s] %s | Wi-Fi disconnected\r\n", timestamp, status);
+  }
+}
+#else
+void logWifiWithoutBle(uint32_t now) {
+  constexpr uint32_t LogInterval = 60000;
+  static uint32_t lastCheck = 0U - LogInterval;
+  if (!wasConnected || now - lastCheck < LogInterval) {
+    return;
+  }
+  lastCheck = now;
+
+  gh::BleThermometer devices[gh::BleDiscoveryCapacity];
+  gh::nearbyBleThermometers(devices);
+  const uint32_t observedAt = millis();
+  for (const auto& device : devices) {
+    if (device.detected && observedAt - device.seenAt < BleReadingTimeout) {
+      return;
+    }
+  }
+  Serial.printf("No Bluetooth thermometer detected. Wi-Fi RSSI: %ld dBm\r\n",
+                static_cast<long>(WiFi.RSSI()));
+}
+#endif
+
 void serviceBle() {
+#ifdef GREENHOUSE_FIXED_WIFI
+  logBleUnavailable(millis());
+#else
+  logWifiWithoutBle(millis());
+#endif
   if (!bleConfigured() || gh::bleScanState() != gh::BleScanState::Scanning) {
     return;
   }
@@ -501,16 +800,141 @@ void serviceBle() {
   bleHumidity = now - device.humidityAt < BleReadingTimeout ? device.humidity : gh::InvalidHumidity;
   const uint8_t humidity = bleHumidity == gh::InvalidHumidity ? 0 : (bleHumidity + 50) / 100 + 1;
   latestLive = {gatewaySession, gatewaySession, gh::unixTime(), static_cast<int32_t>(esp_timer_get_time() / 1000000),
-                bleSequence, device.temperature, 0, Reading::liveFlags(device.batteryPercent), humidity};
+                bleSequence, device.temperature, Reading::encodeBleRssi(device.rssi),
+                Reading::liveFlags(device.batteryPercent), humidity};
   haveLiveReading = true;
   updateTemperature(device.temperature);
   if (!haveBleLog || now - lastBleLog >= radioSettings.interval() * 1000UL) {
     haveBleLog = true;
     lastBleLog = now;
-    if (history.append(latestLive)) {
-      ++bleSequence;
+    queueHistoryReading(latestLive);
+    ++bleSequence;
+  }
+}
+#elif defined(GREENHOUSE_UART_ZIGBEE)
+bool startFireBeetleUart() {
+  uart_config_t config{};
+  config.baud_rate = gh::ZigbeeUartBaud;
+  config.data_bits = UART_DATA_8_BITS;
+  config.parity = UART_PARITY_DISABLE;
+  config.stop_bits = UART_STOP_BITS_1;
+  config.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
+  config.source_clk = UART_SCLK_APB;
+  return uart_param_config(FireBeetleUart, &config) == ESP_OK &&
+         uart_set_pin(FireBeetleUart, FireBeetleTxPin, FireBeetleRxPin,
+                      UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) == ESP_OK &&
+         uart_driver_install(FireBeetleUart, 512, 0, 0, nullptr, 0) == ESP_OK;
+}
+
+void receiveFireBeetleReport(const gh::ZigbeeUartReport& report, uint32_t now) {
+  fireBeetleHeard = true;
+  lastFireBeetleFrame = now;
+  if (report.kind == gh::ZigbeeUartKind::Heartbeat) {
+    return;
+  }
+  if (report.kind == gh::ZigbeeUartKind::Temperature) {
+    remoteTemperature = report.value;
+    lastContact = now;
+    heardSensor = true;
+    updateTemperature(remoteTemperature);
+  } else {
+    remoteHumidity = report.value;
+    lastRemoteHumidity = now;
+  }
+  remoteReportReceived = true;
+  lastRemoteReport = now;
+  if (!remoteLogPending) {
+    remoteLogPendingAt = now;
+  }
+  remoteLogPending = true;
+}
+
+void serviceFireBeetleUart() {
+  if (!fireBeetleUartReady) {
+    return;
+  }
+  static char line[24];
+  static size_t length;
+  static bool discardLine;
+  const uint32_t now = millis();
+  uint8_t input[128];
+  const int count = uart_read_bytes(FireBeetleUart, input, sizeof(input), 0);
+  for (int i = 0; i < count; ++i) {
+    const char ch = input[i];
+    if (ch == '\n') {
+      line[length] = '\0';
+      gh::ZigbeeUartReport report;
+      if (!discardLine && gh::parseZigbeeUartReport(line, report)) {
+        receiveFireBeetleReport(report, now);
+      }
+      length = 0;
+      discardLine = false;
+    } else if (ch != '\r' && !discardLine) {
+      if (ch >= ' ' && ch <= '~' && length < sizeof(line) - 1) {
+        line[length++] = ch;
+      } else {
+        discardLine = true;
+      }
     }
   }
+
+  offline.active = now - lastContact >= gh::ZigbeeUartSensorTimeoutMs;
+  if (remoteHumidity != UINT16_MAX && now - lastRemoteHumidity >= gh::ZigbeeUartSensorTimeoutMs) {
+    remoteHumidity = UINT16_MAX;
+  }
+  haveLiveReading = heardSensor && !offline.active;
+  latestLive.probe = haveLiveReading ? remoteTemperature : gh::InvalidTemperature;
+  latestLive.gatewaySession = gatewaySession;
+  if (remoteLogPending && now - remoteLogPendingAt >= ZigbeeUartSettleMs &&
+      (!remoteHistoryLogged || now - lastRemoteLog >= radioSettings.interval() * 1000UL)) {
+    const uint8_t humidity = remoteHumidity == UINT16_MAX ? 0 : (remoteHumidity + 50) / 100 + 1;
+    const uint32_t age = now - lastRemoteReport;
+    const uint32_t unixNow = gh::unixTime();
+    const Reading reading{gatewaySession, gatewaySession, unixNow ? unixNow - age / 1000 : 0,
+                          static_cast<int32_t>((esp_timer_get_time() / 1000 - age) / 1000), remoteSequence++,
+                          latestLive.probe, 0, Reading::liveFlags(UINT8_MAX), humidity};
+    history.append(reading);
+    remoteHistoryLogged = true;
+    lastRemoteLog = now;
+    remoteLogPending = false;
+  }
+}
+#elif defined(GREENHOUSE_LOCAL_PROBE)
+void serviceLocalProbe() {
+  const uint32_t now = millis();
+  const uint16_t interval = radioSettings.interval();
+  int16_t temperature;
+  uint16_t batteryMv;
+  if (gh::sampleTtgoProbe(interval, temperature, batteryMv)) {
+    if (gh::validTemperature(temperature)) {
+      lastContact = now;
+    }
+    latestLive = {gatewaySession, gatewaySession, gh::unixTime(),
+                  static_cast<int32_t>(esp_timer_get_time() / 1000000), localSequence++,
+                  temperature, batteryMv, Reading::liveFlags(255), 0};
+    haveLiveReading = true;
+    updateTemperature(temperature);
+    queueHistoryReading(latestLive);
+  }
+  offline.active = now - lastContact >= 3000UL * interval;
+}
+
+void serviceLocalDisplay() {
+  static uint32_t refreshedAt;
+  const uint32_t now = millis();
+  if (now - refreshedAt < 500) {
+    return;
+  }
+  refreshedAt = now;
+  const String ip = apRunning ? WiFi.softAPIP().toString() :
+                    wasConnected ? WiFi.localIP().toString() : String();
+  char clock[16] = "NTP pending";
+  if (ntpSynchronized.load()) {
+    formatDisplayClock(clock);
+  }
+  gh::showTtgoStatus(clock, ip.c_str(), apRunning ? apName.c_str() : settings.ssid, apRunning,
+                    haveLiveReading ? latestLive.probe : gh::InvalidTemperature, latestLive.batteryMv(),
+                    wasConnected ? WiFi.RSSI() : gh::UnknownRssi);
 }
 #else
 void serviceZigbee() {
@@ -650,7 +1074,7 @@ void servicePushover() {
     queuePush(PushKind::Offline, offline.active,
 #ifdef GREENHOUSE_BLE_SENSOR
               offline.active ? "No greenhouse Bluetooth temperature received in five minutes."
-#elif defined(GREENHOUSE_ZIGBEE_SENSOR)
+#elif defined(GREENHOUSE_ZIGBEE_SENSOR) || defined(GREENHOUSE_UART_ZIGBEE)
               offline.active ? "No greenhouse Zigbee temperature received in three hours."
 #else
               offline.active ? "No greenhouse readings received in three sampling intervals."
@@ -668,20 +1092,20 @@ bool viaSetupWifi() {
 }
 
 bool authorize(bool post = false) {
-#ifdef GREENHOUSE_ZIGBEE_SENSOR
+#ifdef GREENHOUSE_WEB_LOGIN
+  const char* password = webPassword.isEmpty() ? gh::DefaultSetupLogin : webPassword.c_str();
+  return gh::authorizeWeb(web, Realm, password, post ? &csrf : nullptr);
+#else
   web.sendHeader("Cache-Control", "no-store");
   if (post && web.arg("csrf") != csrf) {
     web.send(403, "text/plain", "Open Settings again and retry.");
     return false;
   }
   return true;
-#else
-  const char* password = webPassword.isEmpty() ? gh::DefaultSetupLogin : webPassword.c_str();
-  return gh::authorizeWeb(web, Realm, password, post ? &csrf : nullptr);
 #endif
 }
 
-#ifndef GREENHOUSE_ZIGBEE_SENSOR
+#ifdef GREENHOUSE_WEB_LOGIN
 void saveWebPassword() {
   if (!authorize(true)) {
     return;
@@ -718,6 +1142,7 @@ void returnToSettings() {
   web.send(303);
 }
 
+#ifndef GREENHOUSE_FIXED_WIFI
 void saveSetupWifiPassword() {
   if (!authorize(true)) {
     return;
@@ -770,7 +1195,16 @@ void saveWifi() {
     strlcpy(updated.wifiPassword, password.c_str(), sizeof(updated.wifiPassword));
   }
   if (saveSettings(updated)) {
-#ifdef GREENHOUSE_ZIGBEE_SENSOR
+#ifdef GREENHOUSE_LOCAL_PROBE
+    forceSetupWifi = false;
+#endif
+#if defined(GREENHOUSE_LOCAL_PROBE)
+    if (viaSetupWifi() && settings.ssid[0]) {
+      web.send(200, "text/plain", "Wi-Fi saved. Join your home Wi-Fi and open the IP shown on the TTGO.");
+    } else {
+      returnToSettings();
+    }
+#elif defined(GREENHOUSE_ZIGBEE_SENSOR)
     if (viaSetupWifi() && settings.ssid[0]) {
       web.send(200, "text/plain", String("Wi-Fi saved. Join your home Wi-Fi and open http://") +
                                   installationName + ".local/ . If needed, find the FireBeetle IP in your router.");
@@ -789,6 +1223,8 @@ void saveWifi() {
     applyWifi = true;
   }
 }
+
+#endif
 
 bool validKey(const String& key) {
   if (key.length() != 30) {
@@ -868,7 +1304,7 @@ void saveTemperatureLimits() {
   }
 }
 
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
 bool validTemperatureLedSettings(const TemperatureLedSettings& led) {
   return led.enabled <= 1 && led.color <= 0xffffff &&
          led.brightness >= 1 && led.brightness <= MaxTemperatureLedBrightness &&
@@ -1077,7 +1513,7 @@ void saveBluetoothSensor() {
   lastContact = millis();
   returnToSettings();
 }
-#else
+#elif defined(GREENHOUSE_ZIGBEE_SENSOR)
 void startZigbeePairing() {
   if (!authorize(true)) {
     return;
@@ -1108,6 +1544,16 @@ const char* sensorStatus() {
          !gh::hasZigbeeSensor(zigbeeAddress) ? "Pair an Aqara sensor in Settings" :
          offline.active ? "Aqara sensor offline" :
          heardSensor ? "Aqara sensor online" : "Paired, waiting for an Aqara temperature report";
+#elif defined(GREENHOUSE_UART_ZIGBEE)
+  return !fireBeetleUartReady ? "FireBeetle UART unavailable" :
+         !fireBeetleHeard ? "Waiting for FireBeetle UART" :
+         millis() - lastFireBeetleFrame >= gh::ZigbeeUartLinkTimeoutMs ? "FireBeetle UART offline" :
+         offline.active ? "Zigbee thermometer offline" :
+         heardSensor ? "Zigbee thermometer online" : "Waiting for Zigbee thermometer";
+#elif defined(GREENHOUSE_LOCAL_PROBE)
+  return offline.active ? "DS18B20 probe offline" :
+         !haveLiveReading ? "Waiting for DS18B20" :
+         gh::validTemperature(latestLive.probe) ? "DS18B20 probe online" : "DS18B20 reading unavailable";
 #else
   return !radioSettings.paired() ? "Sensor is unpaired" :
          !espNowReady ? "ESP-NOW unavailable" :
@@ -1116,15 +1562,41 @@ const char* sensorStatus() {
 #endif
 }
 
-#ifndef GREENHOUSE_ZIGBEE_SENSOR
+#ifdef GREENHOUSE_UART_ZIGBEE
+bool handleFireBeetleUsbCommand(const char* line) {
+  if (strcasecmp(line, "ZIGBEE STATUS") != 0) {
+    return false;
+  }
+  Serial.printf("Zigbee: %s\n", sensorStatus());
+  if (remoteReportReceived) {
+    Serial.printf("Last Zigbee report: %lu s ago\n",
+                  static_cast<unsigned long>((millis() - lastRemoteReport) / 1000));
+  }
+  if (haveLiveReading) {
+    Serial.printf("Zigbee temperature: %.2f C\n", remoteTemperature / 100.0);
+  }
+  if (remoteHumidity != UINT16_MAX) {
+    Serial.printf("Zigbee humidity: %.2f%% RH\n", remoteHumidity / 100.0);
+  }
+  if (apRunning) {
+    const bool defaultKey = !gh::validSetupWifi(setupWifi) || strcmp(setupWifi.key, gh::DefaultSetupWifiPassword) == 0;
+    Serial.printf("Setup Wi-Fi: %s, %s, password %s\n", apName.c_str(), gh::SetupUrl,
+                  defaultKey ? "default" : "custom");
+  }
+  return true;
+}
+#endif
+
+#if defined(GREENHOUSE_PROXY_DISPLAY)
 constexpr int HeaderHeight = 50;
 
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
 bool latestTemperatureOutsideLimits() {
   return haveLiveReading && gh::validTemperature(latestLive.probe) &&
          (latestLive.probe < settings.lowerLimit || latestLive.probe > settings.upperLimit);
 }
 
+#ifdef GREENHOUSE_CYD_PROXY
 void setTemperatureLed(uint32_t color, uint8_t brightness) {
   for (const auto& channel : RgbChannels) {
     const uint32_t component = (color >> channel.shift) & 0xff;
@@ -1173,25 +1645,52 @@ void beginTemperatureLed() {
     Serial.println("Could not start the RGB LED flash timer");
   }
 }
+#else
+void setTemperatureLed(uint32_t color, uint8_t brightness) {
+  const auto component = [color, brightness](int shift) {
+    return static_cast<uint8_t>((((color >> shift) & 0xff) * brightness + 50) / 100);
+  };
+  neopixelWrite(NeoPixelPin, component(16), component(8), component(0));
+}
+
+void beginTemperatureLed() {
+  setTemperatureLed(0, 0);
+}
+#endif
 
 void serviceTemperatureLed() {
+#ifdef GREENHOUSE_CYD_PROXY
   if (!ledOffTimer) {
     return;
   }
+#else
+  static bool ledLit;
+#endif
   static bool alarmLedActive;
   static uint32_t lastFlash;
   const bool shouldFlash = temperatureLedSettings.enabled && heardSensor && !offline.active &&
                            latestLive.gatewaySession == gatewaySession && latestTemperatureOutsideLimits();
+  const uint32_t now = millis();
+#ifdef GREENHOUSE_CYD_PROXY
   if (!shouldFlash && alarmLedActive) {
     esp_timer_stop(ledOffTimer);
     setTemperatureLed(0, 0);
   }
-  const uint32_t now = millis();
+#else
+  if (ledLit && (!shouldFlash || now - lastFlash >= LedFlashDurationMs)) {
+    setTemperatureLed(0, 0);
+    ledLit = false;
+  }
+#endif
   if (shouldFlash && (!alarmLedActive || now - lastFlash >= temperatureLedSettings.periodSeconds * 1000UL)) {
     setTemperatureLed(temperatureLedSettings.color, temperatureLedSettings.brightness);
-    if (esp_timer_start_once(ledOffTimer, LedFlashDurationUs) != ESP_OK) {
+#ifdef GREENHOUSE_CYD_PROXY
+    if (esp_timer_start_once(ledOffTimer, LedFlashDurationMs * 1000UL) != ESP_OK) {
       setTemperatureLed(0, 0);
     }
+#else
+    ledLit = true;
+#endif
     lastFlash = now;
   }
   alarmLedActive = shouldFlash;
@@ -1251,8 +1750,8 @@ void drawStatusHeader() {
   display.setTextSize(2);
   display.setTextColor(TFT_WHITE);
   display.drawString("Greenhouse", 12, 13);
-#ifdef GREENHOUSE_CYD_PROXY
-#ifdef GREENHOUSE_BLE_SENSOR
+#ifdef GREENHOUSE_TOUCH_PROXY
+#if defined(GREENHOUSE_BLE_SENSOR) || defined(GREENHOUSE_UART_ZIGBEE)
   drawTouchButton(ButtonX, display.width() - 2 * ButtonX, "Proxy QR");
 #else
   drawTouchButton(ButtonX, ButtonWidth, "Proxy QR");
@@ -1265,7 +1764,7 @@ void drawSetupQr() {
   auto& display = proxyDisplay;
   const String qr = gh::setupWifiQr(setupWifi, qrTarget);
   const String network = gh::setupNetworkName(setupWifi.ssid, qrTarget);
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
   constexpr int Size = 152;
 #else
   constexpr int Size = 174;
@@ -1276,7 +1775,7 @@ void drawSetupQr() {
   display.setTextDatum(lgfx::middle_center);
   display.drawString(qrTarget == gh::SetupTarget::Proxy ? "Proxy setup Wi-Fi" : "Sensor setup Wi-Fi",
                      display.width() / 2, 16);
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
   const int left = (display.width() - Size) / 2;
   constexpr int QuietZone = 12;
   display.fillRect(left, 32, Size, Size, TFT_WHITE);
@@ -1285,7 +1784,7 @@ void drawSetupQr() {
   display.qrcode(qr.c_str(), (display.width() - Size) / 2, 32, Size, 4, true);
 #endif
   display.setTextSize(1);
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
   display.setTextDatum(lgfx::middle_left);
   display.drawString(network, ButtonX, 191);
   display.setTextDatum(lgfx::middle_right);
@@ -1296,7 +1795,11 @@ void drawSetupQr() {
   display.setTextDatum(lgfx::middle_left);
   display.drawString(gh::SetupUrl, 12, 229);
   display.setTextDatum(m5gfx::middle_right);
+#ifdef GREENHOUSE_CORE2_UART_PROXY
+  display.drawString("A  Back", display.width() - 12, 229);
+#else
   display.drawString("A  Back   B  Switch", display.width() - 12, 229);
+#endif
   display.setTextDatum(m5gfx::middle_left);
 #endif
 }
@@ -1311,24 +1814,13 @@ void updateDisplay(bool redraw = false) {
 
   auto& display = proxyDisplay;
   static char previousClock[16]{};
-  static bool clockReported = false;
   char clock[16] = "NTP pending";
-  const time_t seconds = gh::unixTime();
-  struct tm local{};
-  if (seconds && localtime_r(&seconds, &local)) {
-    strftime(clock, sizeof(clock), "%H:%M:%S", &local);
-    if (ntpSynchronized.load() && !clockReported) {
-      char timeWithZone[24];
-      strftime(timeWithZone, sizeof(timeWithZone), "%H:%M:%S %Z", &local);
-      Serial.printf("NTP synchronized: %s\n", timeWithZone);
-      clockReported = true;
-    }
-  }
+  formatDisplayClock(clock);
   if (redraw) {
     drawStatusHeader();
   }
   if (redraw || strcmp(clock, previousClock) != 0) {
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
     const int clockWidth = display.width() / 2;
 #else
     const int clockWidth = display.width();
@@ -1340,11 +1832,11 @@ void updateDisplay(bool redraw = false) {
     display.drawString(clock, 12, 38);
     strlcpy(previousClock, clock, sizeof(previousClock));
   }
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
   updateHeaderTemperature(now, redraw);
 #endif
 
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
   // Setup instructions and storage errors sit below the regular status rows.
   constexpr int top[] = {52, 77, 171, 98, 120, 137, 188, 153};
   constexpr int height[] = {22, 18, 16, 20, 16, 16, 12, 17};
@@ -1366,11 +1858,17 @@ void updateDisplay(bool redraw = false) {
   } else {
     strlcpy(lines[0], "Connecting to Wi-Fi", sizeof(lines[0]));
   }
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
   if (!gh::validSetupWifi(setupWifi) || strcmp(setupWifi.key, gh::DefaultSetupWifiPassword) == 0) {
     snprintf(lines[2], sizeof(lines[2]), "Setup Wi-Fi %s", gh::DefaultSetupWifiPassword);
   } else if (apRunning) {
     strlcpy(lines[2], "Scan setup QR", sizeof(lines[2]));
+  }
+#elif defined(GREENHOUSE_CORE2_UART_PROXY)
+  if (haveLiveReading && gh::validTemperature(latestLive.probe)) {
+    snprintf(lines[2], sizeof(lines[2]), "%.2f C", latestLive.probe / 100.0);
+  } else {
+    strlcpy(lines[2], "No reading", sizeof(lines[2]));
   }
 #else
   if (apRunning) {
@@ -1402,6 +1900,21 @@ void updateDisplay(bool redraw = false) {
   } else {
     strlcpy(lines[5], "Humidity --", sizeof(lines[5]));
   }
+#elif defined(GREENHOUSE_UART_ZIGBEE)
+#ifdef GREENHOUSE_CORE2_UART_PROXY
+  if (apRunning) {
+    if (!gh::validSetupWifi(setupWifi) || strcmp(setupWifi.key, gh::DefaultSetupWifiPassword) == 0) {
+      snprintf(lines[4], sizeof(lines[4]), "Setup Wi-Fi key %s", gh::DefaultSetupWifiPassword);
+    } else {
+      strlcpy(lines[4], "Press A to scan setup Wi-Fi QR", sizeof(lines[4]));
+    }
+  }
+#endif
+  if (remoteHumidity != UINT16_MAX) {
+    snprintf(lines[5], sizeof(lines[5]), "Humidity %.1f%% RH", remoteHumidity / 100.0);
+  } else {
+    strlcpy(lines[5], "Humidity --", sizeof(lines[5]));
+  }
 #else
   if (!offline.active && gh::validRssi(coreRssi)) {
     snprintf(lines[4], sizeof(lines[4]), "ESP-NOW Proxy RX %d dBm", coreRssi);
@@ -1417,7 +1930,7 @@ void updateDisplay(bool redraw = false) {
   if (!history.writable()) {
     strlcpy(lines[6], "History storage unavailable", sizeof(lines[6]));
   }
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
 #ifdef GREENHOUSE_BLE_SENSOR
   const int batteryPercent = latestLive.batteryPercent();
   if (haveLiveReading && batteryPercent >= 0) {
@@ -1426,8 +1939,8 @@ void updateDisplay(bool redraw = false) {
     strlcpy(lines[7], "Sensor battery --", sizeof(lines[7]));
   }
 #else
-  if (haveLiveReading && latestLive.batteryMv) {
-    snprintf(lines[7], sizeof(lines[7]), "Sensor battery %.2f V", latestLive.batteryMv / 1000.0);
+  if (haveLiveReading && latestLive.batteryMv()) {
+    snprintf(lines[7], sizeof(lines[7]), "Sensor battery %.2f V", latestLive.batteryMv() / 1000.0);
   } else {
     strlcpy(lines[7], "Sensor battery -- V", sizeof(lines[7]));
   }
@@ -1443,7 +1956,7 @@ void updateDisplay(bool redraw = false) {
       continue;
     }
     const bool secondary = index == 1 || (index >= 4 && index <= 6);
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
     const bool smallText = secondary && (index != 1 || wasConnected);
     display.setTextSize(smallText ? 1 : 2);
 #else
@@ -1455,7 +1968,7 @@ void updateDisplay(bool redraw = false) {
     display.setTextColor(index == 3 && *alarm ? TFT_RED : secondary ? TFT_LIGHTGREY : TFT_WHITE);
     display.fillRect(0, top[index], display.width(), height[index], TFT_BLACK);
     display.drawString(lines[index], 12, top[index] + height[index] / 2);
-#ifndef GREENHOUSE_CYD_PROXY
+#ifndef GREENHOUSE_TOUCH_PROXY
     if (index == 6 && gh::validSetupWifi(setupWifi)) {
       display.setTextSize(1);
       display.setTextDatum(m5gfx::middle_right);
@@ -1467,7 +1980,7 @@ void updateDisplay(bool redraw = false) {
   }
 }
 
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
 bool restoreFactorySettings(bool requested) {
   Preferences reset;
   if (!settingsStorage || !reset.begin("ghreset", false, "ghsettings")) {
@@ -1528,7 +2041,7 @@ void serviceDisplay() {
       qrVisible = false;
       updateDisplay(true);
     } else if (!qrVisible && y >= ButtonY && y < ButtonY + ButtonHeight && gh::validSetupWifi(setupWifi)) {
-#ifdef GREENHOUSE_BLE_SENSOR
+#if defined(GREENHOUSE_BLE_SENSOR) || defined(GREENHOUSE_UART_ZIGBEE)
       if (x >= ButtonX && x < proxyDisplay.width() - ButtonX) {
         qrVisible = true;
         drawSetupQr();
@@ -1558,7 +2071,7 @@ void serviceDisplay() {
 
 #endif  // Display-equipped gateways
 
-#ifdef GREENHOUSE_ZIGBEE_SENSOR
+#if defined(GREENHOUSE_ZIGBEE_SENSOR) || defined(GREENHOUSE_BLE_SENSOR) || defined(GREENHOUSE_LOCAL_PROBE)
 constexpr size_t ReadingStatusSize = 480;
 #else
 constexpr size_t ReadingStatusSize = 320;
@@ -1582,6 +2095,11 @@ void formatReadingStatus(char (&status)[ReadingStatusSize], bool withHistory) {
   char sensorFields[72];
   snprintf(sensorFields, sizeof(sensorFields), ",\"bluetooth\":true,\"humidity\":%s,\"batteryPercent\":%s",
            humidity, battery);
+#elif defined(GREENHOUSE_UART_ZIGBEE)
+  char sensorFields[90];
+  const long age = remoteReportReceived ? static_cast<long>((millis() - lastRemoteReport) / 1000) : -1;
+  snprintf(sensorFields, sizeof(sensorFields), ",\"zigbeeSerial\":true,\"humidity\":%d,\"reportAge\":%ld",
+           remoteHumidity == UINT16_MAX ? -1 : static_cast<int>(remoteHumidity), age);
 #elif defined(GREENHOUSE_ZIGBEE_SENSOR)
   char sensorFields[168];
   const bool received = zigbeeReading.lastReport != 0;
@@ -1595,19 +2113,29 @@ void formatReadingStatus(char (&status)[ReadingStatusSize], bool withHistory) {
 #else
   const char* sensorFields = "";
 #endif
+  char runtimeFields[128];
+#if defined(GREENHOUSE_BLE_SENSOR) || defined(GREENHOUSE_LOCAL_PROBE)
+  snprintf(runtimeFields, sizeof(runtimeFields),
+           ",\"uptimeSeconds\":%lu,\"historyWriteFailures\":%lu,\"historyDroppedSamples\":%lu,\"wifiRssiHistory\":true",
+           static_cast<unsigned long>(millis() / 1000), static_cast<unsigned long>(historyWriteFailures),
+           static_cast<unsigned long>(droppedHistorySamples));
+#else
+  snprintf(runtimeFields, sizeof(runtimeFields), ",\"uptimeSeconds\":%lu",
+           static_cast<unsigned long>(millis() / 1000));
+#endif
   snprintf(status, sizeof(status),
            "{\"sensor\":\"%s\",\"alarm\":\"%s\",\"storage\":%s,\"clock\":%s,\"latest\":%s,"
-           "\"batteryMv\":%u,\"interval\":%u,\"historyVersion\":\"%08lx-%08lx\"%s%s",
+           "\"batteryMv\":%u,\"interval\":%u,\"historyVersion\":\"%08lx-%08lx\"%s%s%s",
            sensorStatus(), temperatureAlarm(), history.writable() ? "true" : "false", gh::unixTime() ? "true" : "false",
            latest, static_cast<unsigned>(
 #ifdef GREENHOUSE_ZIGBEE_SENSOR
                zigbeeReading.batteryMv
 #else
-               haveLiveReading ? latestLive.batteryMv : 0
+               haveLiveReading ? latestLive.batteryMv() : 0
 #endif
            ), radioSettings.interval(),
            static_cast<unsigned long>(gatewaySession), static_cast<unsigned long>(history.revision()),
-           sensorFields, withHistory ? ",\"rows\":[" : "}");
+           sensorFields, runtimeFields, withHistory ? ",\"rows\":[" : "}");
 }
 
 #ifdef GREENHOUSE_ZIGBEE_SENSOR
@@ -1751,27 +2279,54 @@ void sendHistory() {
   web.sendContent(status);
   String chunk;
   chunk.reserve(768);
-  for (size_t index = 0; index < history.size() && web.client().connected(); ++index) {
-    const Reading& reading = history.at(index);
+  bool first = true;
+  const bool read = history.visit([&](const Reading& reading) {
+    if (!web.client().connected()) {
+      return false;
+    }
+    const char* separator = first ? "" : ",";
+    first = false;
     char row[80];
 #ifdef GREENHOUSE_ZIGBEE_SENSOR
-    snprintf(row, sizeof(row), "%s[%lu,%d,%u,%d,%d,%u,%d]", index ? "," : "",
-             static_cast<unsigned long>(readingTime(reading)), reading.probe, reading.batteryMv,
+    snprintf(row, sizeof(row), "%s[%lu,%d,%u,%d,%d,%u,%d]", separator,
+             static_cast<unsigned long>(readingTime(reading)), reading.probe, reading.batteryMv(),
              static_cast<int>(reading.humidityPlusOne) - 1, reading.batteryPercent(), reading.pressure,
              reading.humidityHundredths == gh::ZigbeeUnknownHumidity ? -1 : reading.humidityHundredths);
-#elif defined(GREENHOUSE_BLE_SENSOR)
-    snprintf(row, sizeof(row), "%s[%lu,%d,%u,%d,%d]", index ? "," : "",
-             static_cast<unsigned long>(readingTime(reading)), reading.probe, reading.batteryMv,
+#elif defined(GREENHOUSE_BLE_SENSOR) || defined(GREENHOUSE_LOCAL_PROBE)
+    char wifiRssi[5] = "null";
+    const int wifi = reading.wifiRssi();
+    if (gh::validRssi(wifi)) {
+      snprintf(wifiRssi, sizeof(wifiRssi), "%d", wifi);
+    }
+    char bleRssi[5] = "null";
+#ifdef GREENHOUSE_BLE_SENSOR
+    const int ble = reading.bleRssi();
+    if (gh::validRssi(ble)) {
+      snprintf(bleRssi, sizeof(bleRssi), "%d", ble);
+    }
+#endif
+    snprintf(row, sizeof(row), "%s[%lu,%d,%u,%d,%d,null,null,%s,%s]", separator,
+             static_cast<unsigned long>(readingTime(reading)), reading.probe, reading.batteryMv(),
+             static_cast<int>(reading.humidityPlusOne) - 1, reading.batteryPercent(), bleRssi, wifiRssi);
+#elif defined(GREENHOUSE_UART_ZIGBEE)
+    snprintf(row, sizeof(row), "%s[%lu,%d,%u,%d,%d]", separator,
+             static_cast<unsigned long>(readingTime(reading)), reading.probe, reading.batteryMv(),
              static_cast<int>(reading.humidityPlusOne) - 1, reading.batteryPercent());
 #else
-    snprintf(row, sizeof(row), "%s[%lu,%d,%u]", index ? "," : "",
-             static_cast<unsigned long>(readingTime(reading)), reading.probe, reading.batteryMv);
+    snprintf(row, sizeof(row), "%s[%lu,%d,%u]", separator,
+             static_cast<unsigned long>(readingTime(reading)), reading.probe, reading.batteryMv());
 #endif
     chunk += row;
     if (chunk.length() >= 640) {
       web.sendContent(chunk);
       chunk = "";
     }
+    return true;
+  });
+  if (!read) {
+    Serial.println("Could not read saved history.");
+    web.client().stop();
+    return;
   }
   chunk += "]}";
   web.sendContent(chunk);
@@ -1786,6 +2341,10 @@ void clearHistory() {
     web.send(500, "text/plain", "Could not finish clearing history. Check history storage and try again.");
     return;
   }
+#if defined(GREENHOUSE_BLE_SENSOR) || defined(GREENHOUSE_LOCAL_PROBE)
+  pendingHistoryStart = pendingHistoryCount = 0;
+  historyRetryPending = false;
+#endif
   web.sendHeader("Location", "/history");
   web.send(303);
 }
@@ -1798,11 +2357,17 @@ void showDashboard() {
 
 void startWeb() {
   web.on("/", HTTP_GET, [] {
+#ifndef GREENHOUSE_FIXED_WIFI
     if (viaSetupWifi()) {
+#ifdef GREENHOUSE_LOCAL_PROBE
+      gh::sendSetupHome(web, "Greenhouse sensor setup");
+#else
       gh::sendSetupHome(web, "Greenhouse proxy setup");
-    } else {
-      showDashboard();
+#endif
+      return;
     }
+#endif
+    showDashboard();
   });
   web.on("/history", HTTP_GET, showDashboard);
   web.onNotFound([] {
@@ -1817,7 +2382,7 @@ void startWeb() {
   web.on("/history/clear", HTTP_POST, clearHistory);
   web.on("/settings", HTTP_GET, [] {
     if (authorize()) {
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
       const auto* led = &temperatureLedSettings;
 #else
       const TemperatureLedSettings* led = nullptr;
@@ -1830,19 +2395,23 @@ void startWeb() {
                             false, "", led, bluetoothSettings()));
 #elif defined(GREENHOUSE_ZIGBEE_SENSOR)
                             gh::hasZigbeeSensor(zigbeeAddress), sensorStatus(), led));
+#elif defined(GREENHOUSE_LOCAL_PROBE) || defined(GREENHOUSE_UART_ZIGBEE)
+                            false, "", led));
 #else
                             radioSettings.paired(), pairing.status(), led));
 #endif
     }
   });
+#ifndef GREENHOUSE_FIXED_WIFI
   web.on("/settings/wifi", HTTP_POST, saveWifi);
   web.on("/settings/setup-wifi", HTTP_POST, saveSetupWifiPassword);
-#ifndef GREENHOUSE_ZIGBEE_SENSOR
+#endif
+#ifdef GREENHOUSE_WEB_LOGIN
   web.on("/settings/password", HTTP_POST, saveWebPassword);
 #endif
   web.on("/settings/pushover", HTTP_POST, savePush);
   web.on("/settings/temperature", HTTP_POST, saveTemperatureLimits);
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
   web.on("/settings/alarm-led", HTTP_POST, saveTemperatureLedSettings);
 #endif
   web.on("/settings/test", HTTP_POST, testPush);
@@ -1851,8 +2420,11 @@ void startWeb() {
   web.on("/settings/bluetooth", HTTP_POST, saveBluetoothSensor);
 #elif defined(GREENHOUSE_ZIGBEE_SENSOR)
   web.on("/settings/zigbee", HTTP_POST, startZigbeePairing);
-#else
+#elif defined(GREENHOUSE_ESPNOW_SENSOR)
   web.on("/settings/radio", HTTP_POST, saveRadioPassword);
+#endif
+#ifdef GREENHOUSE_LILYGO_OTA
+  gh::registerFirmwareUpdate(web, preferences, settingsStorage);
 #endif
   web.begin();
 }
@@ -1872,7 +2444,7 @@ void setup() {
 #ifndef GREENHOUSE_ZIGBEE_SENSOR
   sntp_set_time_sync_notification_cb([](timeval*) { ntpSynchronized = true; });
 #endif
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
   beginTemperatureLed();
   startupAt = millis();
   pinMode(FactoryResetPin, INPUT_PULLUP);
@@ -1880,25 +2452,40 @@ void setup() {
   resetPressedAt = startupAt;
   proxyDisplay.beginDisplay();
   lastScreenTouch = millis();
+#ifdef GREENHOUSE_WROVER_PROXY
+  Serial.printf("ST7789 display %d x %d, CST820 touch\n", proxyDisplay.width(), proxyDisplay.height());
+#else
   Serial.printf("CYD display %d x %d, CST820 touch\n", proxyDisplay.width(), proxyDisplay.height());
-#elif !defined(GREENHOUSE_ZIGBEE_SENSOR)
+#endif
+#elif defined(GREENHOUSE_LOCAL_PROBE)
+  gh::beginTtgoWifiSensor();
+#elif defined(GREENHOUSE_PROXY_DISPLAY)
   auto config = M5.config();
   config.internal_imu = false;
   config.internal_rtc = false;
   config.internal_mic = false;
   config.internal_spk = false;
+#ifdef GREENHOUSE_CORE2_UART_PROXY
+  config.external_display_value = 0;
+#endif
   config.output_power = false;
   M5.begin(config);
   M5.Display.setRotation(1);
   M5.Display.setBrightness(72);
 #endif
-#ifndef GREENHOUSE_ZIGBEE_SENSOR
+#if defined(GREENHOUSE_PROXY_DISPLAY)
   drawStatusHeader();
 #endif
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);
+#ifdef GREENHOUSE_ESP32_PROXY
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
+    Serial.printf("Wi-Fi station disconnected, reason %u\r\n",
+                  static_cast<unsigned>(info.wifi_sta_disconnected.reason));
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+#endif
   esp_wifi_set_country_code("NL", false);
   esp_wifi_set_ps(WifiPowerSave);
   lastContact = millis();
@@ -1907,7 +2494,7 @@ void setup() {
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
   radioSettings.begin("Gateway", "ghsettings");
   settingsStorage = preferences.begin("greenhouse", false, "ghsettings");
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
   if (settingsStorage && !restoreFactorySettings(false)) {
     Serial.println("Could not finish a pending proxy settings reset");
   }
@@ -1927,15 +2514,21 @@ void setup() {
 
   settings.lowerLimit = 200;
   settings.upperLimit = DefaultUpperLimit;
+#ifdef GREENHOUSE_WIFI_DEFAULTS
+  bool wifiDefaultsNeeded = true;
+#endif
   if (settingsStorage) {
     const size_t size = preferences.getType("config") == PT_BLOB ? preferences.getBytesLength("config") : 0;
     if (size == LegacySettingsSize || size == sizeof(settings)) {
       preferences.getBytes("config", &settings, size);
+#if defined(GREENHOUSE_WIFI_DEFAULTS) && !defined(GREENHOUSE_FIXED_WIFI)
+      wifiDefaultsNeeded = false;
+#endif
       if (size == LegacySettingsSize) {
         settings.upperLimit = max<int16_t>(DefaultUpperLimit, settings.lowerLimit + 100);
       }
     }
-#ifndef GREENHOUSE_ZIGBEE_SENSOR
+#ifdef GREENHOUSE_WEB_LOGIN
     webPassword = preferences.getString(gh::WebPasswordKey, "");
 #endif
 #ifdef GREENHOUSE_BLE_SENSOR
@@ -1949,7 +2542,7 @@ void setup() {
       preferences.getBytes(ZigbeeAddressKey, zigbeeAddress, sizeof(zigbeeAddress));
     }
 #endif
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
     TemperatureLedSettings savedLed;
     if (preferences.getType(TemperatureLedKey) == PT_BLOB &&
         preferences.getBytesLength(TemperatureLedKey) == sizeof(savedLed) &&
@@ -1959,6 +2552,23 @@ void setup() {
     }
 #endif
   }
+#ifdef GREENHOUSE_WIFI_DEFAULTS
+#ifdef GREENHOUSE_ESP32_PROXY
+  constexpr auto& defaultWifiSsid = Esp32WifiSsid;
+  constexpr auto& defaultWifiPassword = Esp32WifiPassword;
+#else
+  constexpr auto& defaultWifiSsid = WroverWifiSsid;
+  constexpr auto& defaultWifiPassword = WroverWifiPassword;
+#endif
+  static_assert(sizeof(defaultWifiSsid) > 1 && sizeof(defaultWifiSsid) <= sizeof(settings.ssid),
+                "The default Wi-Fi SSID must contain 1 to 32 bytes");
+  static_assert(sizeof(defaultWifiPassword) >= 9 && sizeof(defaultWifiPassword) <= sizeof(settings.wifiPassword),
+                "The default Wi-Fi password must contain 8 to 63 bytes");
+  if (wifiDefaultsNeeded) {
+    strlcpy(settings.ssid, defaultWifiSsid, sizeof(settings.ssid));
+    strlcpy(settings.wifiPassword, defaultWifiPassword, sizeof(settings.wifiPassword));
+  }
+#endif
   if (!gh::validSetupWifi(setupWifi)) {
     gh::SetupWifi generated{};
     strlcpy(generated.ssid, installationName, sizeof(generated.ssid));
@@ -1967,9 +2577,14 @@ void setup() {
       Serial.println("Could not store the default setup Wi-Fi profile");
     }
   }
-  apName = gh::setupNetworkName(gh::validSetupWifi(setupWifi) ? setupWifi.ssid : installationName, gh::SetupTarget::Proxy);
+#ifdef GREENHOUSE_FIXED_WIFI
+  apName = gh::setupNetworkName(installationName, GatewaySetupTarget);
+#else
+  apName = gh::setupNetworkName(gh::validSetupWifi(setupWifi) ? setupWifi.ssid : installationName, GatewaySetupTarget);
+#endif
   Serial.printf("PSRAM: %u bytes\r\n", ESP.getPsramSize());
-  if (!history.begin()) {
+  const bool historyReady = history.begin();
+  if (!historyReady) {
     Serial.println("Could not open history storage");
   } else {
     Serial.printf("History loaded: %u readings\r\n", static_cast<unsigned>(history.size()));
@@ -1977,6 +2592,17 @@ void setup() {
 #ifdef GREENHOUSE_BLE_SENSOR
   gh::followBleThermometer(bleAddress);
   gh::startBleScan();
+#elif defined(GREENHOUSE_UART_ZIGBEE)
+  fireBeetleUartReady = startFireBeetleUart();
+  if (fireBeetleUartReady) {
+    Serial.printf("FireBeetle UART RX GPIO%d", FireBeetleRxPin);
+    if (FireBeetleTxPin != UART_PIN_NO_CHANGE) {
+      Serial.printf(", TX GPIO%d", FireBeetleTxPin);
+    }
+    Serial.printf(" at %u baud\n", gh::ZigbeeUartBaud);
+  } else {
+    Serial.println("Could not start FireBeetle UART");
+  }
 #elif defined(GREENHOUSE_ESPNOW_SENSOR)
   for (size_t index = history.size(); index != 0; --index) {
     if (history.at(index - 1).isLive()) {
@@ -1991,17 +2617,30 @@ void setup() {
   }
   startWeb();
   connectWifi();
+#ifdef GREENHOUSE_LILYGO_OTA
+  gh::confirmFirmwareBoot(settingsStorage && historyReady);
+#endif
 #ifdef GREENHOUSE_ZIGBEE_SENSOR
   Serial.println("Type ZIGBEE HELP for USB commands");
 #endif
 }
 
 void loop() {
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
   serviceFactoryReset();
 #endif
 #ifdef GREENHOUSE_ZIGBEE_SENSOR
   const bool serialSettingsChanged = radioSettings.pollSerial(handleZigbeeUsbCommand, true);
+#elif defined(GREENHOUSE_UART_ZIGBEE)
+  const bool serialSettingsChanged = radioSettings.pollSerial(handleFireBeetleUsbCommand);
+#elif defined(GREENHOUSE_LOCAL_PROBE)
+  const bool serialSettingsChanged = false;
+  if (gh::ttgoSetupRequested()) {
+    forceSetupWifi = true;
+    applyWifi = true;
+  }
+#elif defined(GREENHOUSE_LILYGO_OTA)
+  const bool serialSettingsChanged = radioSettings.pollSerial(gh::handleFirmwareUpdateCommand);
 #else
   const bool serialSettingsChanged = radioSettings.pollSerial();
 #endif
@@ -2018,9 +2657,9 @@ void loop() {
       apRunning = false;
       startAccessPoint();
     }
-#ifndef GREENHOUSE_ZIGBEE_SENSOR
+#if defined(GREENHOUSE_PROXY_DISPLAY)
     if (qrVisible
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
         && screenAwake
 #endif
     ) {
@@ -2036,6 +2675,10 @@ void loop() {
 #elif defined(GREENHOUSE_ZIGBEE_SENSOR)
   serviceZigbee();
   serviceZigbeeUsbPairing();
+#elif defined(GREENHOUSE_UART_ZIGBEE)
+  serviceFireBeetleUart();
+#elif defined(GREENHOUSE_LOCAL_PROBE)
+  serviceLocalProbe();
 #else
   char code[MaxPairingCodeLength + 1]{};
   if (radioSettings.takePairingCode(code)) {
@@ -2047,24 +2690,38 @@ void loop() {
   }
   serviceRadio();
 #endif
+#if defined(GREENHOUSE_BLE_SENSOR) || defined(GREENHOUSE_LOCAL_PROBE)
+  servicePendingHistory();
+#endif
   web.handleClient();
+#ifdef GREENHOUSE_LILYGO_OTA
+  gh::finishFirmwareUpdateRequest();
+#endif
   servicePushover();
-#ifdef GREENHOUSE_CYD_PROXY
+#ifdef GREENHOUSE_TOUCH_PROXY
   serviceTemperatureLed();
   serviceDisplay();
-#elif !defined(GREENHOUSE_ZIGBEE_SENSOR)
+#elif defined(GREENHOUSE_LOCAL_PROBE)
+  serviceLocalDisplay();
+#elif defined(GREENHOUSE_PROXY_DISPLAY)
   M5.update();
   if (M5.BtnA.wasPressed() && gh::validSetupWifi(setupWifi)) {
     qrVisible = !qrVisible;
     if (qrVisible) {
+#ifdef GREENHOUSE_CORE2_UART_PROXY
+      qrTarget = gh::SetupTarget::Proxy;
+#else
       qrTarget = wasConnected ? gh::SetupTarget::Sensor : gh::SetupTarget::Proxy;
+#endif
       drawSetupQr();
     } else {
       updateDisplay(true);
     }
+#ifndef GREENHOUSE_CORE2_UART_PROXY
   } else if (qrVisible && M5.BtnB.wasPressed()) {
     qrTarget = qrTarget == gh::SetupTarget::Proxy ? gh::SetupTarget::Sensor : gh::SetupTarget::Proxy;
     drawSetupQr();
+#endif
   } else if (!qrVisible) {
     updateDisplay();
   }

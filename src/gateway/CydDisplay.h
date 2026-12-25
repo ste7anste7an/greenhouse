@@ -10,7 +10,11 @@ class CydDisplay : public lgfx::LGFX_Device {
 
  private:
   lgfx::Bus_SPI bus_;
+#ifdef GREENHOUSE_WROVER_PROXY
+  lgfx::Panel_ST7789 panel_;
+#else
   lgfx::Panel_ILI9341 panel_;
+#endif
   lgfx::Light_PWM backlight_;
   bool touchDown_ = false;
   uint32_t lastPoll_ = 0;

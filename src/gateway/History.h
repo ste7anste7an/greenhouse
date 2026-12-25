@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Greenhouse.h"
+#include <functional>
 
 struct Reading {
   uint32_t nodeSession;
@@ -9,7 +10,7 @@ struct Reading {
   int32_t sampleUptime;
   uint16_t sequence;
   int16_t probe;
-  uint16_t batteryMv;
+  uint16_t batteryOrBleRssi;  // Millivolts or a tagged BLE RSSI magnitude.
   uint8_t flags;  // Bit 0 marks a live sample. Bits 1-7 store battery percent plus one when known.
   uint8_t humidityPlusOne;  // 0 for missing or legacy records, otherwise whole % RH plus one
 #ifdef GREENHOUSE_ZIGBEE_SENSOR
@@ -18,6 +19,42 @@ struct Reading {
 #endif
 
   bool isLive() const { return (flags & 1) != 0; }
+
+  // BLE reports battery percentage. Store RSSI in its unused voltage field
+  // so existing 24-byte records can still be read without migration.
+  static constexpr uint16_t BleRssiTag = 0xff80;
+
+  static uint16_t encodeBleRssi(int rssi) {
+    return gh::validRssi(rssi) ? BleRssiTag | static_cast<uint16_t>(-rssi) : 0;
+  }
+
+  int bleRssi() const {
+    return (batteryOrBleRssi & BleRssiTag) == BleRssiTag ? -static_cast<int>(batteryOrBleRssi & 0x7f) : 0;
+  }
+
+#if defined(GREENHOUSE_BLE_SENSOR) || defined(GREENHOUSE_LOCAL_PROBE)
+  // BLE and local probe samples used gatewaySession for both session fields.
+  // Tag the redundant nodeSession so existing history keeps its record size.
+  static constexpr uint32_t WifiRssiTag = 0x57494600U;
+  static constexpr uint32_t RssiMagnitudeMask = 0x7fU;
+
+  void setWifiRssi(int rssi) {
+    nodeSession = gh::validRssi(rssi)
+        ? gatewaySession ^ (WifiRssiTag | static_cast<uint32_t>(-rssi))
+        : gatewaySession;
+  }
+
+  int wifiRssi() const {
+    const uint32_t tag = nodeSession ^ gatewaySession;
+    return isLive() && (tag & ~RssiMagnitudeMask) == WifiRssiTag
+        ? -static_cast<int>(tag & RssiMagnitudeMask)
+        : gh::UnknownRssi;
+  }
+#endif
+
+  uint16_t batteryMv() const {
+    return (batteryOrBleRssi & BleRssiTag) == BleRssiTag ? 0 : batteryOrBleRssi;
+  }
 
   static uint8_t liveFlags(uint8_t batteryPercent) {
     return batteryPercent <= 100 ? ((batteryPercent + 1) << 1) | 1 : 1;
@@ -40,8 +77,11 @@ class History {
   bool begin();
   bool append(const Reading& reading);
   bool clear();
+  bool visit(const std::function<bool(const Reading&)>& visitor) const;
+#ifndef GREENHOUSE_BLE_SENSOR
   const Reading& at(size_t index) const;
   const Reading* find(uint32_t nodeSession, uint16_t sequence) const;
+#endif
   size_t size() const { return count_; }
   uint32_t revision() const { return revision_; }
   bool writable() const { return writable_; }
@@ -49,6 +89,9 @@ class History {
  private:
   static constexpr size_t Capacity = 1008;
   bool load(const char* path, size_t& records);
+#ifdef GREENHOUSE_BLE_SENSOR
+  size_t olderRecords_ = 0;
+#endif
   void cache(const Reading& reading);
 
   Reading* readings_ = nullptr;

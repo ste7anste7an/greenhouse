@@ -6,9 +6,10 @@ A CYD ESP32 or FireBeetle 2 ESP32-C6 serves the greenhouse dashboard, records re
 | --- | --- | --- | --- |
 | ESP-NOW | `cyd-proxy` | Original TTGO T-Display with a DS18B20 probe | Probe temperature, TTGO battery voltage, and link signal |
 | Bluetooth LE | `cyd-ble-proxy` | Xiaomi Mi Temperature and Humidity Monitor **MJ_HT_V1 (LYWSDCGQ/01ZM)** | Temperature, relative humidity, battery percentage, and Bluetooth signal |
+| Bluetooth LE on ESP32-WROVER | `wrover-ble-proxy` | Xiaomi **MJ_HT_V1 (LYWSDCGQ/01ZM)** | Same BLE readings with the LMS-ESP32v2 display and touch pinout |
 | Zigbee | `firebeetle-c6-zigbee-proxy` | Aqara **WSDCGQ11LM** | Temperature, relative humidity, pressure, battery, and Zigbee link quality |
 
-The CYD builds share their Wi-Fi settings, web login, interval setting, and history. Reflash the CYD with the desired build to change sensor types. The ESP-NOW pairing and Bluetooth monitor selection are saved separately.
+The CYD builds share their Wi-Fi settings, interval setting, and history. Reflash the CYD with the desired build to change sensor types. The ESP-NOW pairing and Bluetooth monitor selection are saved separately.
 
 [Implementation guide](IMPLEMENTATION.md) · [Original design notes](greenhouse-sensor-design.md) · [Xiaomi monitor specifications](https://www.mi.com/uk/mi-temperature-and-humidity-monitor/)
 
@@ -31,6 +32,49 @@ pio run -e cyd-ble-proxy
 pio run -e cyd-ble-proxy -t upload --upload-port COM13
 ```
 
+**Headless Bluetooth proxy on a standard ESP32**
+
+```sh
+pio run -e esp32-ble-proxy
+pio run -e esp32-ble-proxy -t upload
+```
+
+This target uses the standard `esp32dev` board with 4 MB flash. It serves the LMS BLE dashboard and settings on port 80. The serial console at 115200 baud prints the dashboard IP after Wi-Fi connects.
+
+For a headless LilyGO ESP32-WROVER with 4 MB flash, use `pio run -e lilygo-wrover-ble-proxy -t upload`. This target requires `include/Esp32Wifi.local.h` and always uses the credentials compiled from it. If the home network connection fails, join the `Greenhouse-Proxy-…` access point with password `admin123` and open `http://192.168.4.1/` for the dashboard. The target uses PSRAM to cache history. While connected to home Wi-Fi, BLE proxies log Wi-Fi RSSI once a minute if they have seen no supported Bluetooth thermometer in the last five minutes.
+
+To compile in Wi-Fi defaults, define `constexpr char Esp32WifiSsid[]` and `constexpr char Esp32WifiPassword[]` in the Git-ignored `include/Esp32Wifi.local.h`. Saved Wi-Fi settings take precedence. Keep firmware built with that header in the ignored `firmware/esp32/private/` directory.
+
+#### LilyGO firmware updates over Wi-Fi
+
+1. Flash the OTA-enabled layout once over USB with `pio run -e lilygo-wrover-ble-proxy -t upload`. If upgrading from the old layout, back up the device first. The new partition table moves settings and starts a fresh history volume. Record the selected thermometer and alert settings before flashing so you can re-enter them. To preserve settings on an existing board with the old `cyd-proxy.csv` layout, back up the 0x5000-byte NVS partition at 0x250000 with esptool and restore it to 0x3fb000 after the USB upload.
+2. Open the serial monitor at 115200 baud and send `OTA PASSWORD` followed by Enter. Save the generated password. Each use of this command replaces the previous password.
+3. For each Wi-Fi update, run `pio run -e lilygo-wrover-ble-proxy`. On your trusted home network, open the gateway's **Settings → Firmware update** and sign in as `admin` with the generated password. Upload `.pio/build/lilygo-wrover-ble-proxy/firmware.bin`. The app-only image goes into the inactive slot and the gateway restarts after validating it.
+
+Each slot holds 1,966,080 bytes. Use the image from this exact PlatformIO target, since several builds run on the same ESP32 chip. The update page is available only through the gateway's home Wi-Fi interface. Keep the firmware binary private because it contains the compiled Wi-Fi credentials.
+
+**Bluetooth ESP32-WROVER with ST7789 and CST820**
+
+```sh
+pio run -e wrover-ble-proxy
+```
+
+For PlatformIO upload, add `-t upload --upload-port` followed by the WROVER's serial port. The target uses a 4 MB flash layout and supports the 2 MB PSRAM module. The [merged firmware image](firmware/wrover/wrover-ble-proxy.bin) is written at offset `0x0` when flashing with esptool.
+
+For an LMS-ESP32v2 with an ESP32-PICO-V3-02, use `pio run -e lms-esp32v2-ble-proxy` and the [LMS-ESP32v2 firmware image](firmware/wrover/lms-esp32v2-ble-proxy.bin). This target uses the same wiring with the PICO's 8 MB flash configuration.
+
+| Peripheral | Wiring |
+| --- | --- |
+| ST7789 on SPI3 | MOSI GPIO26, SCLK GPIO15, CS GPIO14, DC GPIO27, RESET GPIO13, backlight GPIO12 |
+| CST820 on I²C1 | SDA GPIO32, SCL GPIO33 |
+| NeoPixel | Data GPIO25. Configure it under **Settings → Temperature alarm LED**. |
+
+The ST7789 uses a 240 × 280 panel with row offset 20, inversion enabled, and rotation 1 for a 280 × 240 landscape display. Touch uses rotation 0 with Y flipped. GPIO12 selects the flash supply voltage at reset, so the backlight circuit must preserve the module's boot strap level. [Espressif GPIO12 guidance](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/peripherals/sd_pullup_requirements.html)
+
+Use the **Proxy QR** setup flow and select the Bluetooth monitor under **Settings**. The dashboard and settings open without a web login, as on the CYD BLE build. The WROVER caches history in PSRAM when available and streams directly from flash if the cache cannot be allocated.
+
+For private Wi-Fi defaults, define `constexpr char WroverWifiSsid[]` and `constexpr char WroverWifiPassword[]` in the Git-ignored `include/WroverWifi.local.h` before building. Both PSRAM targets use these defaults when no settings are saved. Keep any firmware built with that header private. The binaries in `firmware/wrover/` are for distribution, and local builds with Wi-Fi credentials belong in the ignored `firmware/wrover/private/` directory.
+
 **FireBeetle 2 ESP32-C6 v1.0 Zigbee proxy**
 
 ```powershell
@@ -45,12 +89,20 @@ For a brownout diagnostic, use `firebeetle-c6-zigbee-brownout-test`. It disables
 
 A plain `pio run` builds the ESP-NOW pair. To test that setup before wiring a DS18B20, upload `ttgo-t-display-test` to the TTGO. It sends a simulated **22.00 °C** and labels it on the sensor display. Use `ttgo-t-display-sensor` for probe readings.
 
+For a TTGO with a wired DS18B20 that serves the dashboard directly over Wi-Fi, use the [standalone TTGO Wi-Fi sensor project](projects/ttgo-wifi-sensor/README.md).
+
+For FireBeetle USB serial output from standard Zigbee thermometers, use the [Zigbee serial reader project](projects/firebeetle-zigbee-serial/README.md).
+
+To relay those readings to Wi-Fi through the LMS-ESP32v2 touchscreen, build `lms-esp32v2-zigbee-uart-proxy` and follow the [FireBeetle-to-LMS UART wiring](projects/firebeetle-zigbee-serial/README.md#forward-readings-to-the-lms-touchscreen-proxy).
+
+For an original M5Stack Core2 touchscreen, use `m5stack-core2-zigbee-uart-proxy` and the [Core2 Port A UART wiring](projects/firebeetle-zigbee-serial/README.md#forward-readings-to-the-m5stack-core2).
+
 ## Connect the CYD to home Wi-Fi
 
 1. Tap the CYD to wake the screen, then tap **Proxy QR**. Scan the code or join **Greenhouse-Proxy-XXXXXX** manually. The default setup Wi-Fi password is **admin123**.
-2. Open the phone's network sign-in prompt or visit **http://192.168.4.1/**. Tap **Open settings** and sign in as **admin** with the default web password **admin**.
+2. Open the phone's network sign-in prompt or visit **http://192.168.4.1/**. Tap **Open settings**. Both CYD builds allow anyone who can reach the proxy to open the dashboard and change settings without a web login.
 3. Save your **2.4 GHz** home network under **Settings → Home Wi-Fi**. Once the CYD connects, tap **Back** and read its IP address on the screen. Return your phone to home Wi-Fi and open that address.
-4. To change the web password, use **Login → Change login password**. Choose 8–64 printable characters. Enter `admin` to restore the default. Change the setup network password separately under **Settings → Setup Wi-Fi** using 8–32 printable characters.
+4. To change the setup network password, open **Settings → Setup Wi-Fi** and enter 8–32 printable characters.
 
 The CYD opens its setup Wi-Fi when it has no home network or cannot connect. The Bluetooth build displays **Proxy QR**. The ESP-NOW build also displays **Sensor QR** for the paired sensor. The first touch after the CYD screen goes dark wakes the display. Tap again to use a button.
 

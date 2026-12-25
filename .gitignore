@@ -1,3 +1,7 @@
 .pio/
 .vscode/
 include/Pairing.local.h
+include/WroverWifi.local.h
+include/Esp32Wifi.local.h
+firmware/wrover/private/
+firmware/esp32/private/

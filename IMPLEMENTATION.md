@@ -83,7 +83,7 @@ The setup password defaults to `admin123`. `setupWifiQr()` builds a phone-friend
 
 ### Authentication and forms
 
-The captive landing page provides a link to settings. The FireBeetle serves configuration, history, and the dashboard directly over its local network. The CYD and TTGO use the shared HTTP Digest helper in [WebLogin.cpp](src/shared/WebLogin.cpp), with username `admin` and default web password `admin`. They save their web passwords independently.
+The captive landing page provides a link to settings. The FireBeetle and both CYD builds serve configuration, history, and the dashboard without a web login. They check CSRF tokens on settings changes. The TTGO uses the shared HTTP Digest helper in [WebLogin.cpp](src/shared/WebLogin.cpp), with username `admin` and default web password `admin`.
 
 | Credential | Used for | Format |
 | --- | --- | --- |
@@ -189,7 +189,7 @@ The CYD's physical reset gesture creates a pending marker, clears both applicati
 
 ### Binary history
 
-[History.cpp](src/gateway/History.cpp) mounts the existing LittleFS history volume and formats an erased volume on first use. It allocates a ring of **1,008** records, trying PSRAM first and then the regular heap. Record writes use `fwrite`, `fflush`, and `fsync` before updating the ring. At 1,008 records in `/current.bin`, the code rotates it to `/previous.bin` and starts a new current file. Startup loads the older file followed by the current file. The ring exposes the latest 1,008 entries. A partial trailing record is skipped and a subsequent write replaces it.
+[History.cpp](src/gateway/History.cpp) mounts the existing LittleFS history volume and formats an erased volume on first use. Record writes use `fwrite`, `fflush`, and `fsync`. At 1,008 records in `/current.bin`, the code rotates it to `/previous.bin` and starts a new current file. The BLE build reads history directly from flash to free about 24 KB of internal RAM for HTTPS. The other builds cache records in a ring, trying PSRAM first and then the regular heap. Both paths expose the latest 1,008 entries. A partial trailing record is skipped and a subsequent write replaces it.
 
 [History.h](src/gateway/History.h) defines a **24-byte** `Reading` shared by both builds.
 
@@ -219,6 +219,8 @@ The gateway streams an embedded dashboard from [Pages.cpp](src/gateway/Pages.cpp
 
 The presets calculate a time range relative to the browser clock, or show **All history**. Dragging across the plot or using the zoom buttons selects a narrower absolute time window. The table follows the time selection and zoom. The selected zoom is retained during automatic refresh. The renderer breaks a line across missing values and sampling gaps exceeding three configured intervals. The **Clear history** button applies to all stored readings regardless of the current time selection.
 
+On the Bluetooth proxy and TTGO Wi-Fi sensor, history saves the device's Wi-Fi signal strength in dBm alongside each sample. The history table and measurement selector show this separately from BLE signal strength. With `wifiRssiHistory` enabled, `/api/history` includes BLE RSSI at row index 7 and Wi-Fi RSSI at row index 8. Older rows and samples taken without a Wi-Fi connection show a dash for Wi-Fi signal strength.
+
 | Method and path | Handler and purpose |
 | --- | --- |
 | `GET /` | Setup landing page on the access point, dashboard on home Wi-Fi |
@@ -241,10 +243,10 @@ Both endpoints return `sensor`, `alarm`, `storage`, `clock`, `latest`, `batteryM
 
 ```text
 ESP-NOW row   [unix_seconds, temperature_c_x100, battery_mv]
-Bluetooth row [unix_seconds, temperature_c_x100, battery_mv, humidity_percent, battery_percent]
+Bluetooth row [unix_seconds, temperature_c_x100, battery_mv, humidity_percent, battery_percent, null, null, rssi_dbm]
 ```
 
-Rows are streamed oldest to newest. A timestamp of 0 means unresolved time. A temperature of `-32768` marks an unavailable probe reading. Missing row humidity and battery percentages use `-1`. Bluetooth rows can include earlier ESP-NOW voltage readings from the shared history. For example, `[1704067200, 2260, 0, 51, 87]` represents 22.60 °C, 51% RH, and 87% battery.
+Rows are streamed oldest to newest. A timestamp of 0 means unresolved time. A temperature of `-32768` marks an unavailable probe reading. Missing row humidity and battery percentages use `-1`. Bluetooth rows can include earlier ESP-NOW voltage readings from the shared history. The sixth and seventh Bluetooth row entries are reserved for the Zigbee fields used by the shared dashboard. Missing RSSI, including readings saved before RSSI recording was added, uses `null`. For example, `[1704067200, 2260, 0, 51, 87, null, null, -68]` represents 22.60 °C, 51% RH, 87% battery, and −68 dBm.
 
 ## Alarms, display, and notifications
 

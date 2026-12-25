@@ -1,5 +1,7 @@
 #include "Pages.h"
+#ifndef GREENHOUSE_DISABLE_WEB_LOGIN
 #include "WebLogin.h"
+#endif
 
 namespace {
 
@@ -83,6 +85,8 @@ static const char Dashboard[] PROGMEM = R"HTML(
           <option value="humidity" id="humidity-option" disabled>Humidity (% RH)</option>
           <option value="pressure" id="pressure-option" hidden disabled>Pressure (hPa)</option>
           <option value="battery" id="battery-option">Battery</option>
+          <option value="ble-rssi" id="ble-rssi-option" hidden disabled>BLE signal strength (dBm)</option>
+          <option value="wifi-rssi" id="wifi-rssi-option" hidden disabled>Wi-Fi signal strength (dBm)</option>
         </select>
       </div>
       <div>
@@ -118,7 +122,9 @@ static const char Dashboard[] PROGMEM = R"HTML(
     <div class="reading-table-scroll"><table id="reading-table">
       <thead><tr><th scope="col">Local time</th><th scope="col">Temperature</th>
         <th id="humidity-column" scope="col" hidden>Humidity</th>
-        <th id="pressure-column" scope="col" hidden>Pressure</th><th scope="col">Battery</th></tr></thead>
+        <th id="pressure-column" scope="col" hidden>Pressure</th><th scope="col">Battery</th>
+        <th id="ble-rssi-column" scope="col" hidden>BLE signal strength</th>
+        <th id="wifi-rssi-column" scope="col" hidden>Wi-Fi signal strength</th></tr></thead>
       <tbody id="rows"></tbody>
     </table></div>
     <div class="controls" id="page-controls">
@@ -138,6 +144,9 @@ static const char Dashboard[] PROGMEM = R"HTML(
   const formatTemperature = value => value === invalid ? 'Probe unavailable' : (value / 100).toFixed(2) + ' °C';
   const formatBattery = (millivolts, percent) => Number.isInteger(percent) && percent >= 0
     ? percent + '%' : millivolts ? (millivolts / 1000).toFixed(2) + ' V' : '—';
+  const validHumidity = (value, max) => Number.isInteger(value) && value >= 0 && value <= max;
+  const historyHumidity = row => validHumidity(row[6], 10000) ? row[6] / 100
+    : validHumidity(row[3], 100) ? row[3] : null;
   const localDate = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium'});
   const tickDate = new Intl.DateTimeFormat(undefined, {month: 'short', day: 'numeric'});
   const localClock = new Intl.DateTimeFormat('en-GB', {
@@ -153,6 +162,8 @@ static const char Dashboard[] PROGMEM = R"HTML(
   let currentPage = 0;
   let showHumidity = false;
   let showPressure = false;
+  let showBleSignal = false;
+  let showWifiSignal = false;
   let visibleRows = [];
   let zoomedRange = null;
   let chartPlot = null;
@@ -179,10 +190,16 @@ static const char Dashboard[] PROGMEM = R"HTML(
     switch (element('history-metric').value) {
       case 'humidity':
         return {name: 'Humidity', unit: '% RH', digits: 1, step: 1, percent: true,
-                read: row => row[6] >= 0 ? row[6] / 100 : row[3] >= 0 ? row[3] : null};
+                read: historyHumidity};
       case 'pressure':
         return {name: 'Pressure', unit: 'hPa', digits: 1, step: 0.1,
                 read: row => row[5] > 0 ? row[5] / 10 : null};
+      case 'ble-rssi':
+        return {name: 'BLE signal strength', unit: 'dBm', digits: 0, step: 1,
+                read: row => row[7] ?? null};
+      case 'wifi-rssi':
+        return {name: 'Wi-Fi signal strength', unit: 'dBm', digits: 0, step: 1,
+                read: row => row[8] ?? null};
       case 'battery':
         return showHumidity
           ? {name: 'Battery', unit: '%', digits: 1, step: 1, percent: true,
@@ -282,17 +299,19 @@ static const char Dashboard[] PROGMEM = R"HTML(
     const offset = currentPage * pageSize;
     const body = element('rows');
     body.replaceChildren();
-    for (const [timestamp, probe, battery, humidity, batteryPercent, pressure, preciseHumidity] of
-         visibleRows.slice(offset, offset + pageSize)) {
+    for (const reading of visibleRows.slice(offset, offset + pageSize)) {
+      const [timestamp, probe, battery, , batteryPercent, pressure, , bleRssi, wifiRssi] = reading;
       const row = body.insertRow();
       row.insertCell().textContent = timestamp ? formatTimestamp(timestamp, localDate) : 'Time unavailable';
       row.insertCell().textContent = formatTemperature(probe);
       if (showHumidity) {
-        row.insertCell().textContent = preciseHumidity >= 0 ? (preciseHumidity / 100).toFixed(1) + '% RH'
-          : humidity >= 0 ? humidity + '% RH' : '—';
+        const humidity = historyHumidity(reading);
+        row.insertCell().textContent = humidity === null ? '—' : humidity.toFixed(1) + '% RH';
       }
       if (showPressure) row.insertCell().textContent = pressure > 0 ? (pressure / 10).toFixed(1) + ' hPa' : '—';
       row.insertCell().textContent = formatBattery(battery, batteryPercent);
+      if (showBleSignal) row.insertCell().textContent = Number.isInteger(bleRssi) ? bleRssi + ' dBm' : '—';
+      if (showWifiSignal) row.insertCell().textContent = Number.isInteger(wifiRssi) ? wifiRssi + ' dBm' : '—';
     }
     element('range').textContent = (offset + 1) + '–' + Math.min(offset + pageSize, visibleRows.length) + ' of ' + visibleRows.length;
     element('newer').disabled = offset === 0;
@@ -372,9 +391,15 @@ static const char Dashboard[] PROGMEM = R"HTML(
   };
 
   async function requestReadings(path) {
-    const response = await fetch(path, {cache: 'no-store'});
-    if (!response.ok) throw new Error('Readings request failed');
-    return response;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
+    try {
+      const response = await fetch(path, {cache: 'no-store', signal: controller.signal});
+      if (!response.ok) throw new Error('Readings request failed');
+      return {data: await response.json(), headers: response.headers};
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   const historyVersion = data => data.historyVersion + ':' + data.clock;
@@ -383,12 +408,12 @@ static const char Dashboard[] PROGMEM = R"HTML(
     try {
       const needsInitialHistory = loadedHistoryVersion === null;
       let response = await requestReadings(needsInitialHistory ? '/api/history' : '/api/status');
-      let data = await response.json();
+      let data = response.data;
       const historyChanged = historyVersion(data) !== loadedHistoryVersion;
       if (historyChanged) {
         if (!needsInitialHistory) {
           response = await requestReadings('/api/history');
-          data = await response.json();
+          data = response.data;
         }
         const historyToken = response.headers.get('X-CSRF-Token');
         element('history-csrf').value = historyToken || '';
@@ -400,20 +425,29 @@ static const char Dashboard[] PROGMEM = R"HTML(
       sampleInterval = data.interval;
       element('temperature').textContent = data.latest === null ? '—' : formatTemperature(data.latest);
       showPressure = data.zigbee === true;
-      showHumidity = data.bluetooth === true || showPressure;
+      showBleSignal = data.bluetooth === true;
+      showWifiSignal = data.wifiRssiHistory === true;
+      const zigbeeSerial = data.zigbeeSerial === true;
+      showHumidity = showBleSignal || showPressure || zigbeeSerial;
+      element('ble-rssi-option').hidden = !showBleSignal;
+      element('ble-rssi-option').disabled = !showBleSignal;
+      element('ble-rssi-column').hidden = !showBleSignal;
+      element('wifi-rssi-option').hidden = !showWifiSignal;
+      element('wifi-rssi-option').disabled = !showWifiSignal;
+      element('wifi-rssi-column').hidden = !showWifiSignal;
       element('humidity-option').disabled = !showHumidity;
       element('pressure-option').hidden = !showPressure;
       element('pressure-option').disabled = !showPressure;
       element('battery-option').textContent = showHumidity ? 'Battery (%)' : 'Battery voltage (V)';
       element('humidity-line').hidden = !showHumidity;
       element('humidity-column').hidden = !showHumidity;
-      element('humidity').textContent = data.humidity >= 0 && data.humidity != null
+      element('humidity').textContent = validHumidity(data.humidity, 10000)
         ? (data.humidity / 100).toFixed(1) + '% RH' : '—';
       element('pressure-line').hidden = !showPressure;
       element('pressure-column').hidden = !showPressure;
       element('pressure').textContent = data.pressure > 0 ? (data.pressure / 10).toFixed(1) + ' hPa' : '—';
       const link = element('zigbee-link');
-      link.hidden = !showPressure || data.reportAge < 0;
+      link.hidden = !(showPressure || zigbeeSerial) || data.reportAge < 0;
       if (!link.hidden) {
         const time = Math.floor(Date.now() / 1000) - data.reportAge;
         link.textContent = 'Last report ' + formatTimestamp(time, localDate)
@@ -460,14 +494,33 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
   String page;
   page.reserve(temperatureLed ? 7500 + bluetooth.length() : 6500);
   const bool useBluetooth = !bluetooth.isEmpty();
+#ifdef GREENHOUSE_LOCAL_PROBE
+  constexpr bool useLocalProbe = true;
+#else
+  constexpr bool useLocalProbe = false;
+#endif
 #ifdef GREENHOUSE_ZIGBEE_SENSOR
   constexpr bool useZigbee = true;
 #else
   constexpr bool useZigbee = false;
 #endif
+#ifdef GREENHOUSE_UART_ZIGBEE
+  constexpr bool useZigbeeSerial = true;
+#else
+  constexpr bool useZigbeeSerial = false;
+#endif
   page += FPSTR(Head);
   page += F("<header><nav><strong>Greenhouse</strong><a href=\"/history\">History</a></nav></header>"
-            "<main><h1>Settings</h1><section><h2>Home Wi-Fi</h2>"
+            "<main><h1>Settings</h1>");
+#ifdef GREENHOUSE_LILYGO_OTA
+  page += F("<p><a href=\"/firmware\">Firmware update</a></p>");
+#endif
+#ifdef GREENHOUSE_FIXED_WIFI
+  page += F("<section><h2>Home Wi-Fi</h2><p>");
+  page += escapeHtml(ssid);
+  page += F("</p><p>Wi-Fi settings are set in firmware.</p></section>");
+#else
+  page += F("<section><h2>Home Wi-Fi</h2>"
             "<p class=\"muted\">Enter your 2.4 GHz network. Leave the password blank to keep "
             "the saved password for the same network. Clear the network name to use setup Wi-Fi only.</p>"
             "<form method=\"post\" action=\"/settings/wifi\">");
@@ -482,7 +535,9 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
   }
   page += F("> Open network</label><button>Save Wi-Fi</button></form></section>"
             "<section><h2>Setup Wi-Fi</h2><p class=\"muted\">");
-  page += useZigbee ? F("This password is for the FireBeetle setup network.")
+  page += useLocalProbe ? F("This password is for the TTGO sensor's setup network.")
+        : useZigbee ? F("This password is for the FireBeetle setup network.")
+        : useZigbeeSerial ? F("This password is for the proxy setup network.")
         : useBluetooth ? F("This password is for the CYD's setup network.")
                        : F("The proxy and paired sensor use this password for their setup networks. "
                            "The sensor applies it on its next successful poll.");
@@ -491,7 +546,16 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
   page += F("<label for=\"setupPassword\">Setup Wi-Fi password</label>"
             "<input id=\"setupPassword\" name=\"setupPassword\" type=\"password\" minlength=\"8\" maxlength=\"32\" "
             "required autocomplete=\"new-password\"><button>Save setup Wi-Fi password</button></form></section>");
-  if (useZigbee) {
+#endif
+  if (useLocalProbe) {
+    page += F("<section><h2>Sampling</h2><p class=\"muted\">Choose how often the TTGO reads the DS18B20 "
+              "and saves a history entry.</p>");
+  } else if (useZigbeeSerial) {
+    page += F("<section><h2>FireBeetle Zigbee link</h2>"
+              "<p>Use the FireBeetle BOOT button or its USB serial command to pair the thermometer.</p>"
+              "</section><section><h2>History interval</h2><p class=\"muted\">Choose the minimum interval "
+              "between saved Zigbee reports.</p>");
+  } else if (useZigbee) {
     page += F("<section><h2>Aqara Zigbee sensor</h2><p role=\"status\">");
     page += escapeHtml(pairingStatus);
     page += F("</p><p>Open pairing, then hold the sensor button for about five seconds until the blue LED flashes. "
@@ -549,7 +613,7 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
     char color[8];
     snprintf(color, sizeof(color), "#%06lx", static_cast<unsigned long>(temperatureLed->color));
     page += F("<section><h2>Temperature alarm LED</h2><p class=\"muted\">"
-              "The CYD's RGB LED flashes while the temperature is outside the configured limits.</p>"
+              "The LED flashes while the temperature is outside the configured limits.</p>"
               "<form method=\"post\" action=\"/settings/alarm-led\">");
     page += field;
     page += F("<label><input type=\"checkbox\" name=\"ledEnabled\" value=\"1\"");
@@ -596,7 +660,7 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
   if (offlineAlert) {
     page += F(" checked");
   }
-  page += useZigbee ? F("> Alert after three hours without a Zigbee temperature</label>")
+  page += (useZigbee || useZigbeeSerial) ? F("> Alert after three hours without a Zigbee temperature</label>")
         : useBluetooth ? F("> Alert after five minutes without a Bluetooth temperature</label>")
                        : F("> Alert after three sampling intervals without readings</label>");
   page += F("<button>Save Pushover</button></form>"
@@ -605,12 +669,14 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
   page += F("<button>Send test notification</button></form><p role=\"status\">");
   page += escapeHtml(pushStatus);
   page += F("</p><p><a href=\"/settings\">Refresh notification status</a></p></section>");
+#ifndef GREENHOUSE_DISABLE_WEB_LOGIN
   if (!useZigbee) {
     page += F("<section><h2>Login</h2><p>Use 8 to 64 printable characters. Enter <code>admin</code> "
               "to restore the default web password.</p>");
     page += gh::passwordForm("/settings/password", csrf);
     page += F("</section>");
   }
+#endif
   page += F("</main>"
             "<script>"
             "document.getElementById('show-push').onchange = e => {"

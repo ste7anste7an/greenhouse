@@ -1,6 +1,7 @@
 #include "Pushover.h"
 
 #include <esp_crt_bundle.h>
+#include <esp_heap_caps.h>
 #include <esp_http_client.h>
 
 namespace {
@@ -38,9 +39,20 @@ int post(const PushJob& job) {
   const esp_err_t header = esp_http_client_set_header(
       client, "Content-Type", "application/x-www-form-urlencoded");
   const esp_err_t body = esp_http_client_set_post_field(client, form.c_str(), form.length());
-  const int status = header == ESP_OK && body == ESP_OK && esp_http_client_perform(client) == ESP_OK
-                         ? esp_http_client_get_status_code(client) : -1;
+  const unsigned freeHeap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  const unsigned largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  esp_err_t result = header != ESP_OK ? header : body;
+  if (result == ESP_OK) {
+    result = esp_http_client_perform(client);
+  }
+  const int status = result == ESP_OK ? esp_http_client_get_status_code(client) : -1;
   esp_http_client_cleanup(client);
+  if (result == ESP_OK) {
+    Serial.printf("Pushover HTTP %d\n", status);
+  } else {
+    Serial.printf("Pushover HTTPS: %s (%u bytes free before request, largest block %u)\n",
+                  esp_err_to_name(result), freeHeap, largestBlock);
+  }
   return status;
 }
 
