@@ -45,6 +45,61 @@ For a headless LilyGO ESP32-WROVER with 4 MB flash, use `pio run -e lilygo-wrove
 
 To compile in Wi-Fi defaults, define `constexpr char Esp32WifiSsid[]` and `constexpr char Esp32WifiPassword[]` in the Git-ignored `include/Esp32Wifi.local.h`. Saved Wi-Fi settings take precedence. Keep firmware built with that header in the ignored `firmware/esp32/private/` directory.
 
+#### WisNode LoRa range experiment
+
+The [Core2 range transmitter and Mac receiver](projects/rak811-range-test/README.md) measure RSSI, SNR, and packet loss between two RAK811 WisNodes using simulated greenhouse readings.
+
+#### Greenhouse over two RAK811 WisNodes
+
+Use two classic LilyGO TTGO T-Display boards with 4 MB flash and the 135 × 240 ST7789 display. The greenhouse ESP32 scans the BLE thermometer and sends a report every 30 seconds. The house ESP32 receives LoRa reports and serves the regular greenhouse dashboard, history, and settings over Wi‑Fi. No Mac-side collector is needed.
+
+Power off the boards before changing the wiring. On both WisNodes, use the module-side UART signals on P5 and remove the two USB–UART routing jumpers (CTX–RXD and CRX–TXD). Leave BOOT in its normal position and keep the antennas attached. Use 3.3 V logic and power the ESP32 and WisNode separately over USB. Keep the 5 V pins disconnected from each other.
+
+| ESP32 | WisNode P5 |
+| --- | --- |
+| GPIO32 (UART RX) | TXD |
+| GPIO33 (UART TX) | RXD |
+| GND | GND |
+
+Both WisNodes must already be in LoRa P2P mode, as configured for the range test. The firmware programs the same 869.525 MHz, SF7, 125 kHz and 5 dBm settings at startup. Regular telemetry and its acknowledgements are plaintext.
+
+The house gateway’s **Heaters** page uses the greenhouse relay’s probe reply window to send settings or an ON/OFF command. The relay stores the settings locally and returns them on later probes. Each ON/OFF command sends three groups of three KaKu frames, with two seconds between groups. The page shows when the greenhouse relay finishes transmission.
+
+Automatic temperature checks default to five minutes. Set the interval on either gateway’s heater page. The house dashboard shows the last commanded state for each heater. Choose **Heater 1 ON/OFF** or **Heater 2 ON/OFF** in the history chart to see its event times, temperature, humidity, and signal strengths. The house gateway stores received events in its regular history.
+
+Build both gateways with the same private AES key in the git-ignored `include/HeaterLora.local.h`. Define a randomly generated, 16-byte `constexpr uint8_t HeaterLoraKey[]` there and keep the resulting firmware files private. Use a new key after a full erase of the greenhouse relay. The LAN page is `/heaters` on the house gateway. Rebuild the VPS relay container from `deploy/tunnel` to enable that page and its control endpoints over the existing tunnel.
+
+```sh
+pio run -e ttgo-lora-relay -t upload --upload-port <greenhouse-esp32-port>
+pio run -e ttgo-lora-gateway -t upload --upload-port <house-esp32-port>
+```
+
+The relay automatically follows a sole supported thermometer after allowing time for discovery. If there are multiple thermometers, open the relay USB serial console at 115200 baud with newline enabled. Send `BLE LIST` to see addresses and `BLE SELECT AA:BB:CC:DD:EE:FF` to save a specific one. The relay continues sending link reports when the thermometer is out of range. Send `LORA AT` in the same console to query the local WisNode firmware version over UART.
+
+The greenhouse display shows live BLE temperature and humidity, the most recent LoRa reply RSSI and SNR, and the percentage of dummy probes acknowledged. The status shows red when an exchange fails and returns to green after the next valid acknowledgement. Short probes fill the two 10-second slots between the 30-second sensor reports, so they measure the link without creating history entries. The house display shows local time, IP address, the latest temperature and humidity, and LoRa status. It shows whether the VPS tunnel is connected.
+
+Use the house ESP32's existing Wi‑Fi setup flow and open its LAN address. The dashboard's **LoRa link** page (`/lora`) shows tunnel status, both directions' RSSI and SNR, sequence gaps, and replies confirmed by the relay. The same page shows remote uptime, free heap, LoRa transmit errors, and BLE signal, sample age and battery. Downlink measurements arrive in the next report. Fresh gateways save history every 30 seconds by default. Existing gateways keep their saved history interval.
+
+The headless `esp32-lora-relay` and `esp32-lora-gateway` targets are also available for ESP32 Dev Modules.
+
+For Wi-Fi firmware updates on the house TTGO, install `ttgo-lora-gateway-ota-v1` once over USB. Its two-slot partition table retains the original Wi-Fi settings and history offsets. At 115200 baud, send `OTA PASSWORD` in the gateway USB serial console to generate an update password. On the local Wi-Fi network, open **Settings → Firmware update**, sign in as `admin`, and upload the app-only image built with `ttgo-lora-gateway-ota-v1-1`. The two OTA builds share the same features and show **v1** or **v1.1** in the lower-right corner of the house display.
+
+For a TTGO UART loopback check, build `ttgo-lora-relay-loopback`. With power off, disconnect the WisNode's TXD and RXD wires, then jumper the TTGO's GPIO33 directly to GPIO32. Power the TTGO up and send `LORA LOOPBACK` in its 115200-baud USB console with newline enabled. The command prints whether the complete byte pattern came back. Power off and remove the jumper before reconnecting the WisNode.
+
+#### Headless LilyGO TTGO Bluetooth proxy
+
+Use `pio run -e ttgo-headless-ble-proxy -t upload --upload-port <serial-port>` for a headless classic ESP32 TTGO with 4 MB flash and verified PSRAM. The target uses the LilyGO dual-slot OTA layout and allows Wi-Fi credentials to be changed from **Settings**. A local `include/Esp32Wifi.local.h` supplies the initial Wi-Fi defaults. Saved credentials take precedence.
+
+If it cannot connect, join its `Greenhouse-Proxy-…` network from Android, stay connected if Android reports no Internet, and open `http://192.168.4.1/`. Choose **Open settings** and enter the Wi-Fi network. Once it connects, open the LAN address printed at 115200 baud and select your Bluetooth thermometer under **Settings**.
+
+For Android setup over Bluetooth, send `BLE SETUP` in the TTGO's 115200-baud serial console. The TTGO restarts and prints its temporary `PROV_…` name and one-time code. In [Espressif's ESP BLE Provisioning app](https://github.com/espressif/esp-idf-provisioning-android), search for the device, enter the code, and choose your Wi-Fi network. The TTGO saves credentials after it joins the network, then restarts the greenhouse proxy. If you cancel by resetting the TTGO or let the three-minute window expire, it resumes using its previous settings. Thermometer scanning pauses during setup.
+
+#### AI-Thinker ESP32-CAM Bluetooth proxy
+
+Use `pio run -e esp32-cam-ble-proxy -t upload --upload-port <serial-port>` for the AI-Thinker ESP32-CAM with 4 MB flash. Use an ESP32-CAM-MB programmer or a USB-to-UART adapter with 3.3 V serial logic. For manual bootloader entry, connect GPIO0 to GND and reset before uploading. Disconnect GPIO0 from GND and reset after uploading. [PlatformIO board reference](https://docs.platformio.org/en/latest/boards/espressif32/esp32cam.html) · [ESP32-CAM programming guide](https://www.makerguides.com/programming-the-esp32-cam/)
+
+When no Wi-Fi credentials are configured, join `Greenhouse-Proxy-…` using `admin123`, open `http://192.168.4.1/`, and enter your Wi-Fi details. After it connects, the 115200-baud serial console prints its LAN address. Open **Settings** there and select your Bluetooth thermometer. The board uses PSRAM to cache history. The camera, flash LED, and microSD slot are unused. The [VPS tunnel](deploy/tunnel/README.md) is optional.
+
 #### LilyGO firmware updates over Wi-Fi
 
 1. Flash the OTA-enabled layout once over USB with `pio run -e lilygo-wrover-ble-proxy -t upload`. If upgrading from the old layout, back up the device first. The new partition table moves settings and starts a fresh history volume. Record the selected thermometer and alert settings before flashing so you can re-enter them. To preserve settings on an existing board with the old `cyd-proxy.csv` layout, back up the 0x5000-byte NVS partition at 0x250000 with esptool and restore it to 0x3fb000 after the USB upload.
@@ -52,6 +107,10 @@ To compile in Wi-Fi defaults, define `constexpr char Esp32WifiSsid[]` and `const
 3. For each Wi-Fi update, run `pio run -e lilygo-wrover-ble-proxy`. On your trusted home network, open the gateway's **Settings → Firmware update** and sign in as `admin` with the generated password. Upload `.pio/build/lilygo-wrover-ble-proxy/firmware.bin`. The app-only image goes into the inactive slot and the gateway restarts after validating it.
 
 Each slot holds 1,966,080 bytes. Use the image from this exact PlatformIO target, since several builds run on the same ESP32 chip. The update page is available only through the gateway's home Wi-Fi interface. Keep the firmware binary private because it contains the compiled Wi-Fi credentials.
+
+#### Remote dashboard through a VPS
+
+The LilyGO ESP32-WROVER and M5Stack Core2 Bluetooth proxies can open an outbound tunnel directly to a VPS. The [Docker Compose setup](deploy/tunnel/README.md) provides HTTPS and browser login without an extra device on the greenhouse Wi-Fi or changes to its router.
 
 **Bluetooth ESP32-WROVER with ST7789 and CST820**
 

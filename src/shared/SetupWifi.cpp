@@ -41,15 +41,20 @@ String gh::setupWifiQr(const SetupWifi& wifi, SetupTarget target) {
   if (!validSetupWifi(wifi)) {
     return "";
   }
-  String qr = F("WIFI:T:WPA;S:");
-  qr += setupNetworkName(wifi.ssid, target);
-  qr += F(";P:");
-  for (const char* character = wifi.key; *character; ++character) {
-    if (strchr("\\;,:\"", *character)) {
-      qr += '\\';
+  return setupWifiQr(setupNetworkName(wifi.ssid, target).c_str(), wifi.key);
+}
+
+String gh::setupWifiQr(const char* ssid, const char* password) {
+  auto appendField = [](String& qr, const char* value) {
+    for (const char* character = value; *character; ++character) {
+      if (strchr("\\;,:\"", *character)) qr += '\\';
+      qr += *character;
     }
-    qr += *character;
-  }
+  };
+  String qr = F("WIFI:T:WPA;S:");
+  appendField(qr, ssid);
+  qr += F(";P:");
+  appendField(qr, password);
   qr += F(";;");
   return qr;
 }
@@ -72,8 +77,8 @@ void gh::sendSetupHome(WebServer& web, const char* title) {
   web.send(200, "text/html; charset=utf-8", page);
 }
 
-void gh::redirectToSetup(WebServer& web) {
+void gh::redirectToSetup(WebServer& web, const char* url) {
   web.sendHeader("Cache-Control", "no-store");
-  web.sendHeader("Location", SetupUrl);
+  web.sendHeader("Location", url);
   web.send(302);
 }

@@ -1,0 +1,1 @@
+tls /etc/caddy/tls/fullchain.pem /etc/caddy/tls/privkey.pem

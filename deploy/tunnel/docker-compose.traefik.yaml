@@ -1,0 +1,45 @@
+services:
+  relay:
+    build: .
+    restart: unless-stopped
+    environment:
+      TUNNEL_DOMAIN: ${TUNNEL_DOMAIN:-greenhouse.ste7an.nl}
+      TUNNEL_PORT: "443"
+      TUNNEL_RELAY_TOKEN: ${TUNNEL_RELAY_TOKEN:-}
+      TUNNEL_DEVICE_TOKEN: ${TUNNEL_DEVICE_TOKEN:?Set TUNNEL_DEVICE_TOKEN in .env}
+    read_only: true
+    volumes:
+      - type: bind
+        source: ${TUNNEL_FIRMWARE_DIRECTORY:-/home/stefan/projects/esp32/firmware_microblocks_lvgl/greenhouse}
+        target: /run/greenhouse/catalog
+        read_only: true
+        bind:
+          create_host_path: false
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks:
+      - proxy
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: proxy
+      traefik.http.services.greenhouse-relay.loadbalancer.server.port: "8080"
+
+      traefik.http.routers.greenhouse-device.entrypoints: websecure
+      traefik.http.routers.greenhouse-device.rule: "Host(`${TUNNEL_DOMAIN:-greenhouse.ste7an.nl}`) && (Path(`/__tunnel`) || Path(`/__relay_tunnel`))"
+      traefik.http.routers.greenhouse-device.priority: "100"
+      traefik.http.routers.greenhouse-device.service: greenhouse-relay
+
+      traefik.http.routers.greenhouse-dashboard.entrypoints: websecure
+      traefik.http.routers.greenhouse-dashboard.rule: "Host(`${TUNNEL_DOMAIN:-greenhouse.ste7an.nl}`)"
+      traefik.http.routers.greenhouse-dashboard.priority: "10"
+      traefik.http.routers.greenhouse-dashboard.service: greenhouse-relay
+      traefik.http.routers.greenhouse-dashboard.middlewares: greenhouse-login,greenhouse-headers
+      traefik.http.middlewares.greenhouse-login.basicauth.users: "${TUNNEL_ADMIN_USER:?Set TUNNEL_ADMIN_USER in .env}:${TUNNEL_ADMIN_HASH:?Set TUNNEL_ADMIN_HASH in .env}"
+      traefik.http.middlewares.greenhouse-login.basicauth.removeheader: "true"
+      traefik.http.middlewares.greenhouse-headers.headers.contenttypenosniff: "true"
+      traefik.http.middlewares.greenhouse-headers.headers.framedeny: "true"
+      traefik.http.middlewares.greenhouse-headers.headers.referrerpolicy: same-origin
+
+networks:
+  proxy:
+    external: true

@@ -64,6 +64,11 @@ struct Reading {
     const int value = flags >> 1;
     return value <= 101 ? value - 1 : -1;
   }
+#ifdef GREENHOUSE_LORA_GATEWAY
+  // Live temperature records use flags 0 through 203. Heater events share the history files.
+  static constexpr uint8_t HeaterEventTag = 0xd0;
+  bool isHeaterEvent() const { return (flags & 0xf0) == HeaterEventTag; }
+#endif
 };
 
 #ifdef GREENHOUSE_ZIGBEE_SENSOR

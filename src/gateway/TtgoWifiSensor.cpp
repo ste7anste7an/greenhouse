@@ -3,7 +3,7 @@
 #include "TtgoWifiSensor.h"
 
 #include <DallasTemperature.h>
-#include <LovyanGFX.hpp>
+#include "TtgoDisplay.h"
 #include <OneWire.h>
 
 #include "Greenhouse.h"
@@ -19,10 +19,6 @@ constexpr uint8_t ProbeRetries = 2;
 OneWire oneWire(ProbePin);
 DallasTemperature probe(&oneWire);
 DeviceAddress address;
-lgfx::Bus_SPI spiBus;
-lgfx::Panel_ST7789 panel;
-lgfx::Light_PWM backlight;
-lgfx::LGFX_Device display;
 
 bool startProbeConversion() {
   probe.begin();
@@ -50,37 +46,8 @@ void gh::beginTtgoWifiSensor() {
   analogSetPinAttenuation(VBAT, ADC_11db);
   probe.setWaitForConversion(false);
 
-  auto spi = spiBus.config();
-  spi.spi_host = SPI2_HOST;
-  spi.freq_write = 40000000;
-  spi.pin_sclk = 18;
-  spi.pin_mosi = 19;
-  spi.pin_miso = -1;
-  spi.pin_dc = 16;
-  spiBus.config(spi);
-  panel.setBus(&spiBus);
-  auto lcd = panel.config();
-  lcd.pin_cs = 5;
-  lcd.pin_rst = 23;
-  lcd.memory_width = 240;
-  lcd.memory_height = 320;
-  lcd.panel_width = 135;
-  lcd.panel_height = 240;
-  lcd.offset_x = 52;
-  lcd.offset_y = 40;
-  lcd.invert = true;
-  lcd.readable = false;
-  lcd.bus_shared = false;
-  panel.config(lcd);
-  auto light = backlight.config();
-  light.pin_bl = 4;
-  backlight.config(light);
-  panel.setLight(&backlight);
-  display.setPanel(&panel);
-  display.init();
-  display.setRotation(1);
-  display.setBrightness(96);
-  display.fillScreen(TFT_BLACK);
+  beginTtgoDisplay();
+  auto& display = ttgoDisplay();
   display.fillRect(0, 0, display.width(), 26, TFT_DARKGREEN);
   display.setTextDatum(lgfx::middle_left);
   display.setTextSize(2);
@@ -149,6 +116,7 @@ bool gh::sampleTtgoProbe(uint16_t interval, int16_t& temperature, uint16_t& batt
 
 void gh::showTtgoStatus(const char* clock, const char* ip, const char* network, bool setup,
                        int16_t temperature, uint16_t batteryMv, int32_t wifiRssi) {
+  auto& display = ttgoDisplay();
   static char previousClock[16]{};
   if (strcmp(clock, previousClock) != 0) {
     constexpr int ClockLeft = 132;

@@ -31,8 +31,16 @@
 #include "FirmwareUpdate.h"
 #include "Greenhouse.h"
 #include "History.h"
+#ifdef GREENHOUSE_LORA_GATEWAY
+#include "LoraGateway.h"
+#ifdef GREENHOUSE_TTGO_LORA
+#include "TtgoLoraDisplay.h"
+#endif
+#endif
 #include "Pages.h"
+#include "WifiSelector.h"
 #include "RadioSettings.h"
+#include "RemoteTunnel.h"
 #if !defined(GREENHOUSE_BLE_SENSOR) && !defined(GREENHOUSE_ZIGBEE_SENSOR) && \
     !defined(GREENHOUSE_LOCAL_PROBE) && !defined(GREENHOUSE_UART_ZIGBEE)
 #define GREENHOUSE_ESPNOW_SENSOR
@@ -53,6 +61,9 @@
 #endif
 #ifdef GREENHOUSE_BLE_SENSOR
 #include "BleThermometers.h"
+#ifdef GREENHOUSE_BLE_PROVISIONING
+#include "BleProvisioning.h"
+#endif
 #elif defined(GREENHOUSE_LOCAL_PROBE)
 #include "TtgoWifiSensor.h"
 #elif defined(GREENHOUSE_UART_ZIGBEE)
@@ -73,6 +84,9 @@
 namespace {
 
 constexpr uint32_t ConnectTimeout = 15000;
+#if defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
+uint32_t wifiSelectionSavedAt;
+#endif
 constexpr uint32_t ReconnectDelay = 60000;
 #ifndef GREENHOUSE_ESPNOW_SENSOR
 constexpr wifi_ps_type_t WifiPowerSave = WIFI_PS_MIN_MODEM;
@@ -164,11 +178,15 @@ RadioSettings radioSettings;
 SecureRadio radio;
 GatewayPairing pairing;
 #elif defined(GREENHOUSE_BLE_SENSOR)
+#ifdef GREENHOUSE_LORA_GATEWAY
+gh::LoraGateway loraGateway;
+#else
 constexpr char BleAddressKey[] = "bleSensor";
 constexpr uint32_t BleReadingTimeout = 5 * 60 * 1000;
 constexpr uint8_t NoBleAddress[6]{};
 uint8_t bleAddress[6]{};
 uint16_t bleSequence;
+#endif
 uint32_t lastBleLog;
 bool haveBleLog;
 uint16_t bleHumidity = gh::InvalidHumidity;
@@ -259,7 +277,7 @@ Alarm offline;
 Alarm lowTemperature;
 Alarm highTemperature;
 int16_t lastValidProbe = gh::InvalidTemperature;
-#if defined(GREENHOUSE_ESPNOW_SENSOR) || defined(GREENHOUSE_BLE_SENSOR)
+#if defined(GREENHOUSE_ESPNOW_SENSOR) || (defined(GREENHOUSE_BLE_SENSOR) && !defined(GREENHOUSE_LORA_GATEWAY))
 int8_t coreRssi = gh::UnknownRssi;
 #endif
 Reading latestLive{};
@@ -326,7 +344,7 @@ void formatDisplayClock(char (&clock)[16]) {
   if (ntpSynchronized.load() && !clockReported) {
     char timeWithZone[24];
     strftime(timeWithZone, sizeof(timeWithZone), "%H:%M:%S %Z", &local);
-    Serial.printf("NTP synchronized: %s\n", timeWithZone);
+    Serial.printf("NTP synchronized: %s\r\n", timeWithZone);
     clockReported = true;
   }
 }
@@ -364,7 +382,7 @@ void startAccessPoint() {
     return;
   }
 #endif
-#ifdef GREENHOUSE_FIXED_WIFI
+#if defined(GREENHOUSE_FIXED_WIFI) || (defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY))
   const char* key = gh::DefaultSetupWifiPassword;
 #else
   const char* key = gh::validSetupWifi(setupWifi) ? setupWifi.key : gh::DefaultSetupWifiPassword;
@@ -474,6 +492,8 @@ void connectWifi() {
 #endif
 #ifdef GREENHOUSE_FIXED_WIFI
     WiFi.begin(settings.ssid, settings.wifiPassword, channel, selectedBssid);
+#elif defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
+    gh::connectToStrongestWifi(settings.ssid, settings.wifiPassword);
 #else
     WiFi.begin(settings.ssid, settings.wifiPassword);
 #endif
@@ -492,7 +512,11 @@ void serviceWifi() {
     ESP.restart();
   }
 #endif
-  if (applyWifi) {
+  if (applyWifi
+#if defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
+      && !gh::wifiScanInProgress() && millis() - wifiSelectionSavedAt >= 1200
+#endif
+  ) {
     applyWifi = false;
     wasConnected = false;
     connectWifi();
@@ -529,7 +553,11 @@ void serviceWifi() {
     logConnectedAccessPoint(now);
 #endif
   } else {
-    if (connecting && now - attemptStarted >= ConnectTimeout) {
+    if (connecting && now - attemptStarted >= ConnectTimeout
+#if defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
+        && !gh::wifiScanInProgress()
+#endif
+    ) {
       WiFi.disconnect();
       connecting = false;
     }
@@ -539,7 +567,11 @@ void serviceWifi() {
     if (!connecting) {
       startAccessPoint();
       startRadio();
-      if (settings.ssid[0] && now - lastAttempt >= ReconnectDelay) {
+      if (settings.ssid[0] && now - lastAttempt >= ReconnectDelay
+#if defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
+          && !gh::wifiScanInProgress()
+#endif
+      ) {
         connectWifi();
       }
     }
@@ -696,6 +728,77 @@ void serviceRadio() {
   }
 }
 
+#elif defined(GREENHOUSE_LORA_GATEWAY)
+void serviceLora() {
+  const bool received = loraGateway.poll();
+  const auto& report = loraGateway.latest();
+  const uint32_t now = millis();
+  if (received && gh::validTemperature(report.temperature)) {
+    lastContact = now - 1000UL * report.bleAgeSeconds;
+  }
+  haveLiveReading = loraGateway.reportOnline() && gh::validTemperature(report.temperature) &&
+                    now - lastContact < gh::LoraBleTimeoutMs;
+  if (!haveLiveReading) {
+    bleHumidity = gh::InvalidHumidity;
+    // Allow time for the relay to boot and obtain its first BLE sample.
+    offline.active = now - lastContact >= gh::LoraBleTimeoutMs;
+    return;
+  }
+  offline.active = false;
+  if (!received) return;
+
+  heardSensor = true;
+  bleHumidity = report.humidity;
+  const uint8_t humidity = bleHumidity == gh::InvalidHumidity ? 0 : (bleHumidity + 50) / 100 + 1;
+  latestLive = {gatewaySession, gatewaySession, gh::unixTime(),
+                static_cast<int32_t>(esp_timer_get_time() / 1000000), static_cast<uint16_t>(report.sequence),
+                report.temperature, Reading::encodeBleRssi(report.bleRssi),
+                Reading::liveFlags(report.battery), humidity};
+  updateTemperature(report.temperature);
+  if (!haveBleLog || now - lastBleLog + 250 >= radioSettings.interval() * 1000UL) {
+    haveBleLog = true;
+    lastBleLog = now;
+    queueHistoryReading(latestLive);
+  }
+}
+#ifdef GREENHOUSE_TTGO_LORA
+void serviceLoraDisplay() {
+  static uint32_t refreshedAt;
+  const uint32_t now = millis();
+  if (now - refreshedAt < 200) return;
+  refreshedAt = now;
+
+  if (apRunning && WiFi.status() != WL_CONNECTED) {
+    gh::showTtgoLoraSetupWifi(apName.c_str());
+    return;
+  }
+  const String ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String();
+  char clock[16] = "--:--:--";
+  if (ntpSynchronized.load()) formatDisplayClock(clock);
+  char updateLine[24]{};
+  bool updateFailed = false;
+#ifdef GREENHOUSE_FIRMWARE_PULL
+  const auto progress = gh::firmwareDownloadProgress();
+  using Phase = gh::FirmwareDownloadPhase;
+  switch (progress.phase) {
+    case Phase::Idle: break;
+    case Phase::Queued:
+    case Phase::Catalog: strcpy(updateLine, "OTA connecting"); break;
+    case Phase::Downloading: snprintf(updateLine, sizeof(updateLine), "OTA download %u%%", progress.percent); break;
+    case Phase::Verifying: strcpy(updateLine, "OTA verifying"); break;
+    case Phase::Restarting: strcpy(updateLine, "OTA rebooting"); break;
+    case Phase::Failed:
+      strcpy(updateLine, "OTA failed");
+      updateFailed = true;
+      break;
+  }
+#endif
+  gh::showTtgoLoraGateway(ip.c_str(), clock,
+                         haveLiveReading ? latestLive.probe : gh::InvalidTemperature, bleHumidity,
+                         loraGateway.heard(), loraGateway.online(), gh::remoteTunnelConnected(),
+                         updateLine, updateFailed);
+}
+#endif
 #elif defined(GREENHOUSE_BLE_SENSOR)
 bool bleConfigured() {
   return memcmp(bleAddress, NoBleAddress, sizeof(bleAddress)) != 0;
@@ -1072,7 +1175,9 @@ void servicePushover() {
 
   if (settings.offlineAlert && alarmDue(offline, now)) {
     queuePush(PushKind::Offline, offline.active,
-#ifdef GREENHOUSE_BLE_SENSOR
+#ifdef GREENHOUSE_LORA_GATEWAY
+              offline.active ? "No greenhouse temperature received through LoRa in five minutes."
+#elif defined(GREENHOUSE_BLE_SENSOR)
               offline.active ? "No greenhouse Bluetooth temperature received in five minutes."
 #elif defined(GREENHOUSE_ZIGBEE_SENSOR) || defined(GREENHOUSE_UART_ZIGBEE)
               offline.active ? "No greenhouse Zigbee temperature received in three hours."
@@ -1219,6 +1324,9 @@ void saveWifi() {
     }
 #else
     returnToSettings();
+#endif
+#if defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
+    wifiSelectionSavedAt = millis();
 #endif
     applyWifi = true;
   }
@@ -1400,7 +1508,7 @@ void saveRadioPassword() {
   }
   returnToSettings();
 }
-#elif defined(GREENHOUSE_BLE_SENSOR)
+#elif defined(GREENHOUSE_BLE_SENSOR) && !defined(GREENHOUSE_LORA_GATEWAY)
 void formatBleAddress(const uint8_t* address, char (&text)[18]) {
   snprintf(text, sizeof(text), "%02X:%02X:%02X:%02X:%02X:%02X",
            address[0], address[1], address[2], address[3], address[4], address[5]);
@@ -1527,7 +1635,12 @@ void startZigbeePairing() {
 #endif
 
 const char* sensorStatus() {
-#ifdef GREENHOUSE_BLE_SENSOR
+#ifdef GREENHOUSE_LORA_GATEWAY
+  return !loraGateway.heard() ? "Waiting for LoRa relay" :
+         !loraGateway.online() ? "LoRa relay offline" :
+         !haveLiveReading ? "LoRa online · waiting for remote Bluetooth temperature" :
+         "LoRa relay and Bluetooth sensor online";
+#elif defined(GREENHOUSE_BLE_SENSOR)
   return gh::bleScanState() == gh::BleScanState::Failed ? "Bluetooth unavailable" :
          !bleConfigured() ? "Select Bluetooth sensor" :
          offline.active ? "Bluetooth sensor offline" :
@@ -2092,9 +2205,14 @@ void formatReadingStatus(char (&status)[ReadingStatusSize], bool withHistory) {
   if (haveLiveReading && batteryPercent >= 0) {
     snprintf(battery, sizeof(battery), "%d", batteryPercent);
   }
-  char sensorFields[72];
+  char sensorFields[96];
+#ifdef GREENHOUSE_LORA_GATEWAY
+  snprintf(sensorFields, sizeof(sensorFields), ",\"bluetooth\":true,\"humidity\":%s,\"batteryPercent\":%s,\"heaterState\":%u",
+           humidity, battery, loraGateway.heaterOutputs());
+#else
   snprintf(sensorFields, sizeof(sensorFields), ",\"bluetooth\":true,\"humidity\":%s,\"batteryPercent\":%s",
            humidity, battery);
+#endif
 #elif defined(GREENHOUSE_UART_ZIGBEE)
   char sensorFields[90];
   const long age = remoteReportReceived ? static_cast<long>((millis() - lastRemoteReport) / 1000) : -1;
@@ -2287,6 +2405,15 @@ void sendHistory() {
     const char* separator = first ? "" : ",";
     first = false;
     char row[80];
+#ifdef GREENHOUSE_LORA_GATEWAY
+    if (reading.isHeaterEvent()) {
+      snprintf(row, sizeof(row), "%s[%lu,%d,0,%d,-1,null,null,%d,null,%u,%u,%d]", separator,
+               static_cast<unsigned long>(readingTime(reading)), reading.probe,
+               static_cast<int>(reading.humidityPlusOne) - 1, -static_cast<int>(reading.batteryOrBleRssi & 0xff),
+               (reading.flags & 3) + 1U, (reading.flags >> 2) & 3U, -static_cast<int>(reading.batteryOrBleRssi >> 8));
+    } else
+#endif
+    {
 #ifdef GREENHOUSE_ZIGBEE_SENSOR
     snprintf(row, sizeof(row), "%s[%lu,%d,%u,%d,%d,%u,%d]", separator,
              static_cast<unsigned long>(readingTime(reading)), reading.probe, reading.batteryMv(),
@@ -2316,6 +2443,7 @@ void sendHistory() {
     snprintf(row, sizeof(row), "%s[%lu,%d,%u]", separator,
              static_cast<unsigned long>(readingTime(reading)), reading.probe, reading.batteryMv());
 #endif
+    }
     chunk += row;
     if (chunk.length() >= 640) {
       web.sendContent(chunk);
@@ -2355,11 +2483,21 @@ void showDashboard() {
   }
 }
 
+#ifdef GREENHOUSE_LORA_GATEWAY
+bool authorizeHouseHeaters(bool post = false) {
+  if (!viaSetupWifi()) return authorize(post);
+  web.send(403, "text/plain", "Open heater controls on the house network.");
+  return false;
+}
+#endif
+
 void startWeb() {
   web.on("/", HTTP_GET, [] {
 #ifndef GREENHOUSE_FIXED_WIFI
     if (viaSetupWifi()) {
-#ifdef GREENHOUSE_LOCAL_PROBE
+#if defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
+      gh::redirectToSetup(web, gh::SetupSettingsUrl);
+#elif defined(GREENHOUSE_LOCAL_PROBE)
       gh::sendSetupHome(web, "Greenhouse sensor setup");
 #else
       gh::sendSetupHome(web, "Greenhouse proxy setup");
@@ -2370,13 +2508,38 @@ void startWeb() {
     showDashboard();
   });
   web.on("/history", HTTP_GET, showDashboard);
+#ifdef GREENHOUSE_LORA_GATEWAY
+  web.on("/lora", HTTP_GET, [] {
+    if (authorize()) loraGateway.sendStatus(web);
+  });
+  web.on("/heaters", HTTP_GET, [] {
+    if (authorizeHouseHeaters()) loraGateway.showHeaters(web, csrf);
+  });
+  web.on("/heater/status", HTTP_GET, [] {
+    if (authorizeHouseHeaters()) loraGateway.heaterStatus(web);
+  });
+  web.on("/heater/config", HTTP_POST, [] {
+    if (authorizeHouseHeaters(true)) loraGateway.saveHeaters(web);
+  });
+  web.on("/heater/send", HTTP_POST, [] {
+    if (authorizeHouseHeaters(true)) loraGateway.switchHeater(web);
+  });
+#endif
   web.onNotFound([] {
     if (viaSetupWifi() && (web.method() == HTTP_GET || web.method() == HTTP_HEAD)) {
+#if defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
+      gh::redirectToSetup(web, gh::SetupSettingsUrl);
+#else
       gh::redirectToSetup(web);
+#endif
     } else {
       web.send(404, "text/plain", "Page not found.");
     }
   });
+#if defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
+  web.on("/api/wifi/scan", HTTP_POST, [] { if (authorize(true)) gh::startWifiScan(web); });
+  web.on("/api/wifi/scan", HTTP_GET, [] { if (authorize()) gh::sendWifiScan(web); });
+#endif
   web.on("/api/status", HTTP_GET, sendReadingStatus);
   web.on("/api/history", HTTP_GET, sendHistory);
   web.on("/history/clear", HTTP_POST, clearHistory);
@@ -2391,11 +2554,11 @@ void startWeb() {
                settingsPage(csrf, settings.ssid, settings.wifiPassword[0] != 0, settings.pushToken,
                             settings.pushUser, settings.lowerLimit, settings.upperLimit, settings.lowerAlert,
                             settings.upperAlert, settings.offlineAlert, pushStatus, radioSettings.interval(),
-#ifdef GREENHOUSE_BLE_SENSOR
+#if defined(GREENHOUSE_BLE_SENSOR) && !defined(GREENHOUSE_LORA_GATEWAY)
                             false, "", led, bluetoothSettings()));
 #elif defined(GREENHOUSE_ZIGBEE_SENSOR)
                             gh::hasZigbeeSensor(zigbeeAddress), sensorStatus(), led));
-#elif defined(GREENHOUSE_LOCAL_PROBE) || defined(GREENHOUSE_UART_ZIGBEE)
+#elif defined(GREENHOUSE_LOCAL_PROBE) || defined(GREENHOUSE_UART_ZIGBEE) || defined(GREENHOUSE_LORA_GATEWAY)
                             false, "", led));
 #else
                             radioSettings.paired(), pairing.status(), led));
@@ -2404,7 +2567,9 @@ void startWeb() {
   });
 #ifndef GREENHOUSE_FIXED_WIFI
   web.on("/settings/wifi", HTTP_POST, saveWifi);
+#if !defined(GREENHOUSE_TTGO_LORA) || !defined(GREENHOUSE_LORA_GATEWAY)
   web.on("/settings/setup-wifi", HTTP_POST, saveSetupWifiPassword);
+#endif
 #endif
 #ifdef GREENHOUSE_WEB_LOGIN
   web.on("/settings/password", HTTP_POST, saveWebPassword);
@@ -2416,7 +2581,7 @@ void startWeb() {
 #endif
   web.on("/settings/test", HTTP_POST, testPush);
   web.on("/settings/sampling", HTTP_POST, saveSampling);
-#ifdef GREENHOUSE_BLE_SENSOR
+#if defined(GREENHOUSE_BLE_SENSOR) && !defined(GREENHOUSE_LORA_GATEWAY)
   web.on("/settings/bluetooth", HTTP_POST, saveBluetoothSensor);
 #elif defined(GREENHOUSE_ZIGBEE_SENSOR)
   web.on("/settings/zigbee", HTTP_POST, startZigbeePairing);
@@ -2425,6 +2590,9 @@ void startWeb() {
 #endif
 #ifdef GREENHOUSE_LILYGO_OTA
   gh::registerFirmwareUpdate(web, preferences, settingsStorage);
+#ifdef GREENHOUSE_FIRMWARE_PULL
+  gh::registerFirmwareDownload(web, csrf);
+#endif
 #endif
   web.begin();
 }
@@ -2531,7 +2699,7 @@ void setup() {
 #ifdef GREENHOUSE_WEB_LOGIN
     webPassword = preferences.getString(gh::WebPasswordKey, "");
 #endif
-#ifdef GREENHOUSE_BLE_SENSOR
+#if defined(GREENHOUSE_BLE_SENSOR) && !defined(GREENHOUSE_LORA_GATEWAY)
     if (preferences.getType(BleAddressKey) == PT_BLOB &&
         preferences.getBytesLength(BleAddressKey) == sizeof(bleAddress)) {
       preferences.getBytes(BleAddressKey, bleAddress, sizeof(bleAddress));
@@ -2589,7 +2757,32 @@ void setup() {
   } else {
     Serial.printf("History loaded: %u readings\r\n", static_cast<unsigned>(history.size()));
   }
-#ifdef GREENHOUSE_BLE_SENSOR
+#ifdef GREENHOUSE_BLE_PROVISIONING
+  // Confirm a new OTA image before allowing a manual provisioning reboot.
+  gh::confirmFirmwareBoot(settingsStorage && historyReady);
+  char provisionName[14];
+  snprintf(provisionName, sizeof(provisionName), "PROV_%02X%02X%02X", mac[3], mac[4], mac[5]);
+  gh::ProvisionedWifi provisioned{};
+  if (settingsStorage && gh::runBleProvisioningIfRequested(provisionName, provisioned)) {
+    if (provisioned.ssid[0]) {
+      Settings updated = settings;
+      strlcpy(updated.ssid, provisioned.ssid, sizeof(updated.ssid));
+      strlcpy(updated.wifiPassword, provisioned.password, sizeof(updated.wifiPassword));
+      const bool saved = preferences.putBytes("config", &updated, sizeof(updated)) == sizeof(updated);
+      mbedtls_platform_zeroize(&updated, sizeof(updated));
+      mbedtls_platform_zeroize(&provisioned, sizeof(provisioned));
+      Serial.println(saved ? "Bluetooth Wi-Fi settings saved." : "Could not save Bluetooth Wi-Fi settings.");
+    }
+    Serial.flush();
+    ESP.restart();
+  }
+#endif
+#ifdef GREENHOUSE_LORA_GATEWAY
+#ifdef GREENHOUSE_TTGO_LORA
+  gh::beginTtgoLoraDisplay();
+#endif
+  loraGateway.begin(history, gatewaySession);
+#elif defined(GREENHOUSE_BLE_SENSOR)
   gh::followBleThermometer(bleAddress);
   gh::startBleScan();
 #elif defined(GREENHOUSE_UART_ZIGBEE)
@@ -2617,8 +2810,11 @@ void setup() {
   }
   startWeb();
   connectWifi();
-#ifdef GREENHOUSE_LILYGO_OTA
+#if defined(GREENHOUSE_LILYGO_OTA) && !defined(GREENHOUSE_BLE_PROVISIONING)
   gh::confirmFirmwareBoot(settingsStorage && historyReady);
+#endif
+#ifdef GREENHOUSE_REMOTE_TUNNEL
+  gh::startRemoteTunnel();
 #endif
 #ifdef GREENHOUSE_ZIGBEE_SENSOR
   Serial.println("Type ZIGBEE HELP for USB commands");
@@ -2640,7 +2836,14 @@ void loop() {
     applyWifi = true;
   }
 #elif defined(GREENHOUSE_LILYGO_OTA)
-  const bool serialSettingsChanged = radioSettings.pollSerial(gh::handleFirmwareUpdateCommand);
+  const bool serialSettingsChanged = radioSettings.pollSerial([](const char* command) {
+#ifdef GREENHOUSE_BLE_PROVISIONING
+    if (settingsStorage && gh::handleBleProvisioningCommand(command)) {
+      return true;
+    }
+#endif
+    return gh::handleFirmwareUpdateCommand(command);
+  });
 #else
   const bool serialSettingsChanged = radioSettings.pollSerial();
 #endif
@@ -2648,6 +2851,9 @@ void loop() {
     Serial.flush();
     ESP.restart();
   }
+#if defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
+  gh::serviceWifiScan();
+#endif
   serviceWifi();
   if (applySetupWifi && millis() - setupWifiChangedAt >= 400) {
     applySetupWifi = false;
@@ -2670,7 +2876,12 @@ void loop() {
   if (apRunning) {
     setupDns.processNextRequest();
   }
-#ifdef GREENHOUSE_BLE_SENSOR
+#ifdef GREENHOUSE_LORA_GATEWAY
+  serviceLora();
+#ifdef GREENHOUSE_TTGO_LORA
+  serviceLoraDisplay();
+#endif
+#elif defined(GREENHOUSE_BLE_SENSOR)
   serviceBle();
 #elif defined(GREENHOUSE_ZIGBEE_SENSOR)
   serviceZigbee();

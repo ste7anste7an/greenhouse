@@ -1,0 +1,7 @@
+services:
+  caddy:
+    ports: !override
+      - "${TUNNEL_PORT:-7777}:${TUNNEL_PORT:-7777}"
+    volumes:
+      - ./tls-existing.caddy:/etc/caddy/tls.caddy:ro
+      - ./tls:/etc/caddy/tls:ro

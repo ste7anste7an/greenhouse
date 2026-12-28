@@ -1,0 +1,20 @@
+https://{$TUNNEL_DOMAIN}:{$TUNNEL_PORT} {
+	import tls.caddy
+
+	header X-Content-Type-Options nosniff
+	header X-Frame-Options DENY
+	header Referrer-Policy no-referrer
+
+	handle /__tunnel {
+		reverse_proxy relay:8080
+	}
+
+	handle {
+		basic_auth {
+			{$TUNNEL_ADMIN_USER} {$TUNNEL_ADMIN_HASH}
+		}
+		reverse_proxy relay:8080 {
+			header_up -Authorization
+		}
+	}
+}

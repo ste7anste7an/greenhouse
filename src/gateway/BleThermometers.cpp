@@ -1,17 +1,23 @@
-#ifdef GREENHOUSE_BLE_SENSOR
+#if defined(GREENHOUSE_BLE_SENSOR) || defined(GREENHOUSE_LORA_RELAY)
 
 #include "BleThermometers.h"
 
 #include <atomic>
+#ifdef GREENHOUSE_RELAY_MAINTENANCE
+#include <NimBLEDevice.h>
+#else
 #include <esp_bt.h>
 #include <esp_bt_main.h>
 #include <esp_gap_ble_api.h>
 #include <esp_wifi.h>
+#endif
 
+#ifndef GREENHOUSE_RELAY_MAINTENANCE
 // Arduino releases the controller memory at startup unless Bluetooth is in use.
 extern "C" bool btInUse() {
   return true;
 }
+#endif
 
 namespace {
 
@@ -21,7 +27,9 @@ gh::BleThermometer discovered[gh::BleDiscoveryCapacity];
 uint8_t followedAddress[6]{};
 portMUX_TYPE discoveryLock = portMUX_INITIALIZER_UNLOCKED;
 std::atomic<gh::BleScanState> scanState{gh::BleScanState::Starting};
+#ifndef GREENHOUSE_RELAY_MAINTENANCE
 esp_ble_scan_params_t scanParams{};
+#endif
 
 uint16_t littleEndian16(const uint8_t* bytes) {
   return static_cast<uint16_t>(bytes[0]) | (static_cast<uint16_t>(bytes[1]) << 8);
@@ -116,6 +124,26 @@ void rememberAdvertisement(const gh::BleThermometer& observation) {
   portEXIT_CRITICAL(&discoveryLock);
 }
 
+#ifdef GREENHOUSE_RELAY_MAINTENANCE
+class RelayBleCallbacks final : public NimBLEAdvertisedDeviceCallbacks {
+  void onResult(NimBLEAdvertisedDevice* device) override {
+    gh::BleThermometer observation;
+    if (!gh::readBleAdvertisement(device->getPayload(), device->getPayloadLength(), observation)) return;
+    const auto address = device->getAddress();
+    const auto* native = address.getNative();
+    // GAP stores this address least-significant byte first; the saved address uses display order.
+    for (size_t i = 0; i < sizeof(observation.address); ++i) {
+      observation.address[i] = native[sizeof(observation.address) - 1 - i];
+    }
+    observation.seenAt = millis();
+    const int rssi = device->getRSSI();
+    observation.rssi = gh::validRssi(rssi) ? rssi : gh::UnknownRssi;
+    rememberAdvertisement(observation);
+  }
+};
+
+RelayBleCallbacks relayBleCallbacks;
+#else
 void scanEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* info) {
   if (event == ESP_GAP_BLE_SCAN_PARAM_SET_COMPLETE_EVT) {
     if (info->scan_param_cmpl.status != ESP_BT_STATUS_SUCCESS || esp_ble_gap_start_scanning(0) != ESP_OK) {
@@ -146,6 +174,16 @@ bool bleInitStep(const char* step, esp_err_t result) {
   return false;
 }
 
+bool startBleHost() {
+  if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_UNINITIALIZED &&
+      !bleInitStep("host init", esp_bluedroid_init())) return false;
+  return bleInitStep("host enable", esp_bluedroid_enable()) &&
+         bleInitStep("scanner registration", esp_ble_gap_register_callback(scanEvent)) &&
+         bleInitStep("scan parameters", esp_ble_gap_set_scan_params(&scanParams));
+}
+
+#endif
+
 }  // namespace
 
 bool gh::readBleAdvertisement(const uint8_t* data, size_t size, BleThermometer& observation) {
@@ -168,10 +206,21 @@ bool gh::readBleAdvertisement(const uint8_t* data, size_t size, BleThermometer& 
 }
 
 void gh::startBleScan() {
-  // The ESP32 coexistence driver requires Wi-Fi modem sleep before enabling BLE.
+#ifdef GREENHOUSE_RELAY_MAINTENANCE
+  NimBLEDevice::init("");
+  auto* scan = NimBLEDevice::getScan();
+  scan->setAdvertisedDeviceCallbacks(&relayBleCallbacks, true);
+  scan->setActiveScan(false);
+  scan->setInterval(100);
+  scan->setWindow(50);
+  scan->setMaxResults(0);
+  scanState = scan->start(0, nullptr, false) ? BleScanState::Scanning : BleScanState::Failed;
+#else
+#ifndef GREENHOUSE_LORA_RELAY
   if (!bleInitStep("Wi-Fi modem sleep", esp_wifi_set_ps(WIFI_PS_MIN_MODEM))) {
     return;
   }
+#endif
   esp_bt_controller_config_t config = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
   config.mode = ESP_BT_MODE_BLE;
   esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
@@ -182,12 +231,10 @@ void gh::startBleScan() {
   scanParams.scan_window = 80;
   scanParams.scan_duplicate = BLE_SCAN_DUPLICATE_DISABLE;
   if (bleInitStep("controller init", esp_bt_controller_init(&config)) &&
-      bleInitStep("controller enable", esp_bt_controller_enable(ESP_BT_MODE_BLE)) &&
-      bleInitStep("host init", esp_bluedroid_init()) &&
-      bleInitStep("host enable", esp_bluedroid_enable()) &&
-      bleInitStep("scanner registration", esp_ble_gap_register_callback(scanEvent))) {
-    bleInitStep("scan parameters", esp_ble_gap_set_scan_params(&scanParams));
+      bleInitStep("controller enable", esp_bt_controller_enable(ESP_BT_MODE_BLE))) {
+    startBleHost();
   }
+#endif
 }
 
 gh::BleScanState gh::bleScanState() {

@@ -1,50 +1,16 @@
 #include "Pages.h"
+#include "GreenhouseWeb.h"
+#include "WifiSelector.h"
+#ifdef GREENHOUSE_COMPRESSED_DASHBOARD
+#include "CompressedDashboard.h"
+#include <memory>
+#include <rom/miniz.h>
+#endif
 #ifndef GREENHOUSE_DISABLE_WEB_LOGIN
 #include "WebLogin.h"
 #endif
 
 namespace {
-
-const char Head[] PROGMEM = R"HTML(<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Greenhouse</title>
-<style>
-  :root { color-scheme: light; font-family: system-ui, sans-serif; color: #23332b; background: #edf2eb; }
-  * { box-sizing: border-box; }
-  body { margin: 0; }
-  header { background: #174937; color: white; }
-  nav, main { width: min(940px, 100%); margin: auto; padding: 18px 22px; }
-  nav { display: flex; justify-content: space-between; align-items: center; }
-  nav a { color: white; text-underline-offset: 3px; }
-  nav strong { font-size: 1.1rem; }
-  h1 { margin: 0 0 12px; font-size: 1.7rem; }
-  h2 { margin: 0 0 12px; font-size: 1.08rem; }
-  section { background: white; border: 1px solid #d5dfd4; border-radius: 12px; padding: 18px; margin: 0 0 16px; }
-  p { margin: 8px 0; }
-  .muted, small { color: #4a6053; }
-  #temperature { font-size: clamp(2.2rem, 8vw, 3.4rem); line-height: 1.1; font-weight: 650; }
-  canvas { display: block; width: 100%; height: 245px; touch-action: pan-y; cursor: crosshair; }
-  .chart-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-bottom: 10px; }
-  .chart-controls label { margin-top: 0; }
-  .chart-zoom { display: flex; flex-wrap: wrap; gap: 6px; }
-  #chart-plot { position: relative; }
-  #chart-selection { position: absolute; top: 14px; bottom: 33px; pointer-events: none; background: #1d785433; border-inline: 1px solid #1d7854; }
-  .reading-table-scroll { overflow-x: auto; }
-  table { width: 100%; border-collapse: collapse; text-align: left; font-variant-numeric: tabular-nums; }
-  th, td { padding: 9px 5px; border-bottom: 1px solid #e0e8df; }
-  td:last-child, th:last-child { text-align: right; }
-  .controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; }
-  button { background: #1d5a41; color: white; border: 0; border-radius: 6px; padding: 9px 12px; font: inherit; cursor: pointer; }
-  button:disabled { background: #dce5db; color: #4a6053; cursor: default; }
-  label { display: block; margin: 12px 0 6px; }
-  input:not([type=checkbox]) { display: block; width: min(100%, 400px); padding: 9px; border: 1px solid #aebfb2; border-radius: 6px; font: inherit; }
-  input[type=color] { width: 5rem; height: 2.5rem; padding: 4px; }
-  select { display: block; max-width: 100%; padding: 8px; border: 1px solid #aebfb2; border-radius: 6px; font: inherit; }
-  form button { margin-top: 12px; }
-  [hidden] { display: none; }
-</style></head><body>
-)HTML";
 
 String escapeHtml(const String& value) {
   String escaped;
@@ -63,8 +29,15 @@ String escapeHtml(const String& value) {
 
 }  // namespace
 
-static const char Dashboard[] PROGMEM = R"HTML(
-<header><nav><strong>Greenhouse</strong><a href="/settings">Settings</a></nav></header>
+#ifndef GREENHOUSE_COMPRESSED_DASHBOARD
+static const char Dashboard[] PROGMEM =
+R"HTML(
+<header><nav><strong>Greenhouse</strong><a href="/settings">Settings</a>
+)HTML"
+#ifdef GREENHOUSE_LORA_GATEWAY
+R"HTML(<a href="/lora">LoRa link</a><a href="/heaters">Heaters</a>)HTML"
+#endif
+R"HTML(</nav></header>
 <main>
   <section aria-label="Latest reading">
     <h1>Latest temperature</h1>
@@ -74,6 +47,12 @@ static const char Dashboard[] PROGMEM = R"HTML(
     <p class="muted">Sensor battery <span id="battery">—</span></p>
     <p id="zigbee-link" class="muted" hidden></p>
     <p id="status" class="muted" role="status">Loading readings…</p>
+)HTML"
+#ifdef GREENHOUSE_LORA_GATEWAY
+R"HTML(    <p id="heater-states">Last heater commands · Heater 1: — · Heater 2: —</p>
+)HTML"
+#endif
+R"HTML(
   </section>
   <section>
     <h2>History chart</h2>
@@ -87,6 +66,13 @@ static const char Dashboard[] PROGMEM = R"HTML(
           <option value="battery" id="battery-option">Battery</option>
           <option value="ble-rssi" id="ble-rssi-option" hidden disabled>BLE signal strength (dBm)</option>
           <option value="wifi-rssi" id="wifi-rssi-option" hidden disabled>Wi-Fi signal strength (dBm)</option>
+)HTML"
+#ifdef GREENHOUSE_LORA_GATEWAY
+R"HTML(          <option value="heater1">Heater 1 ON/OFF</option>
+          <option value="heater2">Heater 2 ON/OFF</option>
+)HTML"
+#endif
+R"HTML(
         </select>
       </div>
       <div>
@@ -117,14 +103,20 @@ static const char Dashboard[] PROGMEM = R"HTML(
     </div>
   </section>
   <section id="history" hidden>
-    <h2>Readings</h2>
+    <h2 id="history-title">Readings</h2>
     <p id="table-note" class="muted" hidden>No saved readings in this time range.</p>
     <div class="reading-table-scroll"><table id="reading-table">
       <thead><tr><th scope="col">Local time</th><th scope="col">Temperature</th>
         <th id="humidity-column" scope="col" hidden>Humidity</th>
-        <th id="pressure-column" scope="col" hidden>Pressure</th><th scope="col">Battery</th>
+        <th id="pressure-column" scope="col" hidden>Pressure</th><th id="battery-column" scope="col">Battery</th>
         <th id="ble-rssi-column" scope="col" hidden>BLE signal strength</th>
-        <th id="wifi-rssi-column" scope="col" hidden>Wi-Fi signal strength</th></tr></thead>
+        <th id="wifi-rssi-column" scope="col" hidden>Wi-Fi signal strength</th>
+)HTML"
+#ifdef GREENHOUSE_LORA_GATEWAY
+R"HTML(        <th id="heater-lora-column" scope="col" hidden>LoRa uplink RSSI</th>
+)HTML"
+#endif
+R"HTML(      </tr></thead>
       <tbody id="rows"></tbody>
     </table></div>
     <div class="controls" id="page-controls">
@@ -169,6 +161,20 @@ static const char Dashboard[] PROGMEM = R"HTML(
   let chartPlot = null;
   let drag = null;
   let loadedHistoryVersion = null;
+)HTML"
+#ifdef GREENHOUSE_LORA_GATEWAY
+R"HTML(
+  const heaterNumber = () => Number(element('history-metric').value.slice(6)) || 0;
+  const selectedRows = () => {
+    const heater = heaterNumber();
+    return rows.filter(row => heater ? Math.ceil(row[9] / 2) === heater : !row[9]);
+  };
+)HTML"
+#else
+R"HTML(  const selectedRows = () => rows;
+)HTML"
+#endif
+R"HTML(
 
   function selectedRange() {
     const seconds = Number(element('history-period').value);
@@ -176,10 +182,11 @@ static const char Dashboard[] PROGMEM = R"HTML(
       const end = Math.floor(Date.now() / 1000);
       return {start: end - seconds, end};
     }
-    for (let index = rows.length - 1; index >= 0; index--) {
-      if (rows[index][0]) {
-        const start = rows[index][0];
-        const end = rows[0][0];
+    const readings = selectedRows();
+    for (let index = readings.length - 1; index >= 0; index--) {
+      if (readings[index][0]) {
+        const start = readings[index][0];
+        const end = readings[0][9] ? Math.max(readings[0][0], Math.floor(Date.now() / 1000)) : readings[0][0];
         return start === end ? {start: start - sampleInterval / 2, end: end + sampleInterval / 2} : {start, end};
       }
     }
@@ -187,6 +194,13 @@ static const char Dashboard[] PROGMEM = R"HTML(
   }
 
   function selectedMetric() {
+)HTML"
+#ifdef GREENHOUSE_LORA_GATEWAY
+R"HTML(    const heater = heaterNumber();
+    if (heater) return {name: 'Heater ' + heater, unit: 'state', step: 1, binary: true, read: row => row[9] % 2};
+)HTML"
+#endif
+R"HTML(
     switch (element('history-metric').value) {
       case 'humidity':
         return {name: 'Humidity', unit: '% RH', digits: 1, step: 1, percent: true,
@@ -217,6 +231,16 @@ static const char Dashboard[] PROGMEM = R"HTML(
     const note = element('chart-note');
     const metric = selectedMetric();
     const points = visibleRows.filter(row => row[0]).reverse().map(row => [row[0], metric.read(row)]);
+)HTML"
+#ifdef GREENHOUSE_LORA_GATEWAY
+R"HTML(    if (metric.binary && range) {
+      const before = selectedRows().find(row => row[0] && row[0] < range.start);
+      if (before) points.unshift([range.start, metric.read(before)]);
+      if (points.length) points.push([range.end, points[points.length - 1][1]]);
+    }
+)HTML"
+#endif
+R"HTML(
     const valid = points.filter(point => point[1] !== null);
     chartPlot = null;
     note.hidden = valid.length > 0;
@@ -240,9 +264,9 @@ static const char Dashboard[] PROGMEM = R"HTML(
     const values = valid.map(point => point[1]);
     const floor = Math.floor(Math.min(...values) / metric.step) * metric.step;
     const ceiling = Math.ceil(Math.max(...values) / metric.step) * metric.step;
-    const span = Math.max(4 * metric.step, ceiling - floor);
+    const span = metric.binary ? 1 : Math.max(4 * metric.step, ceiling - floor);
     const bottom = (floor + ceiling - span) / 2;
-    const lowest = metric.percent ? Math.max(0, Math.min(bottom, 100 - span)) : bottom;
+    const lowest = metric.binary ? 0 : metric.percent ? Math.max(0, Math.min(bottom, 100 - span)) : bottom;
     const x = time => bounds.left + (time - start) / (end - start) * (bounds.right - bounds.left);
     const y = value => bounds.bottom - (value - lowest) / span * (bounds.bottom - bounds.top);
     ctx.font = '12px system-ui, sans-serif';
@@ -250,9 +274,10 @@ static const char Dashboard[] PROGMEM = R"HTML(
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     ctx.strokeStyle = '#d5dfd4';
-    for (let tick = 0; tick <= 4; tick++) {
-      const value = lowest + span * tick / 4;
-      ctx.fillText(value.toFixed(metric.digits), bounds.left - 7, y(value));
+    const ticks = metric.binary ? 1 : 4;
+    for (let tick = 0; tick <= ticks; tick++) {
+      const value = lowest + span * tick / ticks;
+      ctx.fillText(metric.binary ? (tick ? 'ON' : 'OFF') : value.toFixed(metric.digits), bounds.left - 7, y(value));
       ctx.beginPath();
       ctx.moveTo(bounds.left, y(value));
       ctx.lineTo(bounds.right, y(value));
@@ -278,8 +303,9 @@ static const char Dashboard[] PROGMEM = R"HTML(
       const px = x(point[0]);
       const py = y(point[1]);
       ctx.beginPath();
-      if (previous && point[0] - previous[0] <= maxGap) {
+      if (previous && (metric.binary || point[0] - previous[0] <= maxGap)) {
         ctx.moveTo(x(previous[0]), y(previous[1]));
+        if (metric.binary) ctx.lineTo(px, y(previous[1]));
         ctx.lineTo(px, py);
         ctx.stroke();
       } else {
@@ -291,7 +317,16 @@ static const char Dashboard[] PROGMEM = R"HTML(
   }
 
   function showTable() {
-    element('history').hidden = rows.length === 0;
+)HTML"
+#ifdef GREENHOUSE_LORA_GATEWAY
+R"HTML(    const heater = heaterNumber();
+    element('history-title').textContent = heater ? 'Heater ' + heater + ' events' : 'Readings';
+    element('battery-column').textContent = heater ? 'Command' : 'Battery';
+    element('heater-lora-column').hidden = !heater;
+    element('wifi-rssi-column').hidden = heater || !showWifiSignal;
+)HTML"
+#endif
+R"HTML(    element('history').hidden = selectedRows().length === 0;
     element('reading-table').hidden = visibleRows.length === 0;
     element('page-controls').hidden = visibleRows.length === 0;
     element('table-note').hidden = visibleRows.length > 0;
@@ -309,6 +344,17 @@ static const char Dashboard[] PROGMEM = R"HTML(
         row.insertCell().textContent = humidity === null ? '—' : humidity.toFixed(1) + '% RH';
       }
       if (showPressure) row.insertCell().textContent = pressure > 0 ? (pressure / 10).toFixed(1) + ' hPa' : '—';
+)HTML"
+#ifdef GREENHOUSE_LORA_GATEWAY
+R"HTML(      if (heater) {
+        row.insertCell().textContent = (reading[9] % 2 ? 'ON' : 'OFF') + ' · ' + ['Temperature', 'Greenhouse page', 'House page'][reading[10]];
+        row.insertCell().textContent = bleRssi ? bleRssi + ' dBm' : '—';
+        row.insertCell().textContent = reading[11] + ' dBm';
+        continue;
+      }
+)HTML"
+#endif
+R"HTML(
       row.insertCell().textContent = formatBattery(battery, batteryPercent);
       if (showBleSignal) row.insertCell().textContent = Number.isInteger(bleRssi) ? bleRssi + ' dBm' : '—';
       if (showWifiSignal) row.insertCell().textContent = Number.isInteger(wifiRssi) ? wifiRssi + ' dBm' : '—';
@@ -323,7 +369,8 @@ static const char Dashboard[] PROGMEM = R"HTML(
   function renderHistory() {
     const range = zoomedRange || selectedRange();
     const filtered = zoomedRange || Number(element('history-period').value) > 0;
-    visibleRows = filtered ? rows.filter(row => range && row[0] && row[0] >= range.start && row[0] <= range.end) : rows;
+    const readings = selectedRows();
+    visibleRows = filtered ? readings.filter(row => range && row[0] && row[0] >= range.start && row[0] <= range.end) : readings;
     drawChart(range);
     showTable();
     element('zoom-in').disabled = !chartPlot || range.end - range.start <= minimumZoom();
@@ -424,6 +471,13 @@ static const char Dashboard[] PROGMEM = R"HTML(
       const intervalChanged = sampleInterval !== data.interval;
       sampleInterval = data.interval;
       element('temperature').textContent = data.latest === null ? '—' : formatTemperature(data.latest);
+)HTML"
+#ifdef GREENHOUSE_LORA_GATEWAY
+R"HTML(      const output = bit => data.heaterState & (bit << 2) ? data.heaterState & bit ? 'ON' : 'OFF' : 'Unknown';
+      element('heater-states').textContent = 'Last heater commands · Heater 1: ' + output(1) + ' · Heater 2: ' + output(2);
+)HTML"
+#endif
+R"HTML(
       showPressure = data.zigbee === true;
       showBleSignal = data.bluetooth === true;
       showWifiSignal = data.wifiRssiHistory === true;
@@ -471,8 +525,7 @@ static const char Dashboard[] PROGMEM = R"HTML(
   element('newer').onclick = () => { currentPage--; showTable(); };
   element('older').onclick = () => { currentPage++; showTable(); };
   element('clear-history').onsubmit = () => window.confirm('Permanently clear all saved readings?');
-  element('history-metric').onchange = renderHistory;
-  element('history-period').onchange = element('zoom-reset').onclick = () => {
+  element('history-metric').onchange = element('history-period').onchange = element('zoom-reset').onclick = () => {
     zoomedRange = null;
     currentPage = 0;
     renderHistory();
@@ -483,6 +536,7 @@ static const char Dashboard[] PROGMEM = R"HTML(
   refresh();
 </script></body></html>
 )HTML";
+#endif
 
 String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved,
                     const char* pushToken, const char* pushUser, int16_t lowerLimit, int16_t upperLimit,
@@ -504,21 +558,31 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
 #else
   constexpr bool useZigbee = false;
 #endif
+#ifdef GREENHOUSE_LORA_GATEWAY
+  constexpr bool useLora = true;
+#else
+  constexpr bool useLora = false;
+#endif
 #ifdef GREENHOUSE_UART_ZIGBEE
   constexpr bool useZigbeeSerial = true;
 #else
   constexpr bool useZigbeeSerial = false;
 #endif
-  page += FPSTR(Head);
+  gh::appendPageHead(page, F("Greenhouse"));
   page += F("<header><nav><strong>Greenhouse</strong><a href=\"/history\">History</a></nav></header>"
             "<main><h1>Settings</h1>");
 #ifdef GREENHOUSE_LILYGO_OTA
-  page += F("<p><a href=\"/firmware\">Firmware update</a></p>");
+  page += F("<p><a href=\"/firmware\">Upload firmware file (LAN)</a></p>");
+#endif
+#ifdef GREENHOUSE_FIRMWARE_PULL
+  page += F("<p><a href=\"/firmware/online\">Online firmware update</a></p>");
 #endif
 #ifdef GREENHOUSE_FIXED_WIFI
   page += F("<section><h2>Home Wi-Fi</h2><p>");
   page += escapeHtml(ssid);
   page += F("</p><p>Wi-Fi settings are set in firmware.</p></section>");
+#elif defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
+  gh::appendWifiSettings(page, F("/settings/wifi"), csrf, ssid, wifiPasswordSaved);
 #else
   page += F("<section><h2>Home Wi-Fi</h2>"
             "<p class=\"muted\">Enter your 2.4 GHz network. Leave the password blank to keep "
@@ -533,11 +597,11 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
   if (*ssid && !wifiPasswordSaved) {
     page += F(" checked");
   }
-  page += F("> Open network</label><button>Save Wi-Fi</button></form></section>"
-            "<section><h2>Setup Wi-Fi</h2><p class=\"muted\">");
+  page += F("> Open network</label><button>Save Wi-Fi</button></form></section>");
+  page += F("<section><h2>Setup Wi-Fi</h2><p class=\"muted\">");
   page += useLocalProbe ? F("This password is for the TTGO sensor's setup network.")
         : useZigbee ? F("This password is for the FireBeetle setup network.")
-        : useZigbeeSerial ? F("This password is for the proxy setup network.")
+        : (useZigbeeSerial || useLora) ? F("This password is for the proxy setup network.")
         : useBluetooth ? F("This password is for the CYD's setup network.")
                        : F("The proxy and paired sensor use this password for their setup networks. "
                            "The sensor applies it on its next successful poll.");
@@ -550,6 +614,10 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
   if (useLocalProbe) {
     page += F("<section><h2>Sampling</h2><p class=\"muted\">Choose how often the TTGO reads the DS18B20 "
               "and saves a history entry.</p>");
+  } else if (useLora) {
+    page += F("<section><h2>History interval</h2><p class=\"muted\">Set the minimum interval "
+              "between saved LoRa reports. The relay sends every 30 seconds.</p>"
+              "<p><a href=\"/lora\">View LoRa link and relay statistics</a></p>");
   } else if (useZigbeeSerial) {
     page += F("<section><h2>FireBeetle Zigbee link</h2>"
               "<p>Use the FireBeetle BOOT button or its USB serial command to pair the thermometer.</p>"
@@ -694,9 +762,39 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
 }
 
 void sendDashboard(WebServer& web) {
+#ifdef GREENHOUSE_COMPRESSED_DASHBOARD
+  struct DashboardBuffer {
+    tinfl_decompressor inflater;
+    uint8_t text[DashboardBlockSize];
+  };
+  std::unique_ptr<DashboardBuffer> buffer(new (std::nothrow) DashboardBuffer);
+  if (!buffer) {
+    web.send(503, "text/plain", "Dashboard temporarily unavailable.");
+    return;
+  }
+#endif
   web.setContentLength(CONTENT_LENGTH_UNKNOWN);
   web.send(200, "text/html; charset=utf-8", "");
-  web.sendContent_P(Head);
+  web.sendContent_P(gh::PageStart);
+  web.sendContent_P(PSTR("Greenhouse"));
+  web.sendContent_P(gh::PageStyleAndBody);
+#ifdef GREENHOUSE_COMPRESSED_DASHBOARD
+  const uint8_t* source = CompressedDashboard;
+  for (const size_t compressedSize : DashboardBlockLengths) {
+    tinfl_init(&buffer->inflater);
+    size_t input = compressedSize;
+    size_t output = sizeof(buffer->text);
+    const auto result = tinfl_decompress(&buffer->inflater, source, &input, buffer->text, buffer->text, &output,
+                                         TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+    if (result != TINFL_STATUS_DONE || input != compressedSize) {
+      web.client().stop();
+      return;
+    }
+    web.sendContent(reinterpret_cast<const char*>(buffer->text), output);
+    source += compressedSize;
+  }
+#else
   web.sendContent_P(Dashboard);
+#endif
   web.sendContent("");
 }

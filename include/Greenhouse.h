@@ -8,7 +8,11 @@ namespace gh {
 constexpr uint16_t Magic = 0x4847;
 constexpr uint8_t Version = 1;
 constexpr uint8_t Node = 1;
+#ifdef GREENHOUSE_LORA_GATEWAY
+constexpr uint16_t Interval = 30;
+#else
 constexpr uint16_t Interval = 600;
+#endif
 constexpr uint16_t MinInterval = 10;
 constexpr uint16_t MaxInterval = 3600;
 constexpr uint8_t LastChannel = 13;

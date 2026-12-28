@@ -1,0 +1,22 @@
+services:
+  nginx_fw:
+    image: nginx:latest
+    restart: always
+    container_name: nginx_fw
+    volumes:
+      - /home/stefan/projects/esp32/firmware_microblocks_lvgl:/usr/share/nginx/html:ro
+      - /home/stefan/projects/greenhouse/greenhouse.htpasswd:/etc/nginx/greenhouse.htpasswd:ro
+      - /home/stefan/projects/esp32/firmware-nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=proxy"
+      - "traefik.http.routers.nginx_fw-secure.entrypoints=websecure"
+      - "traefik.http.routers.nginx_fw-secure.rule=Host(`firmware.ste7an.nl`)"
+      - "traefik.http.routers.nginx_fw-secure.middlewares=nginx-fw-cors"
+      - "traefik.http.middlewares.nginx-fw-cors.headers.customresponseheaders.Access-Control-Allow-Origin=*"
+
+networks:
+  proxy:
+    external: true
