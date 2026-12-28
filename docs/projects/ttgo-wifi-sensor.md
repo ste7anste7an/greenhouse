@@ -13,14 +13,14 @@ This project runs on the original LilyGO TTGO T-Display ESP32. It reads a wired 
 
 ## Build and flash
 
-Open this directory as a PlatformIO project inside the greenhouse repository, or run these commands from the repository root.
+Open [`projects/ttgo-wifi-sensor`](../../projects/ttgo-wifi-sensor) as a PlatformIO project, or run these commands from the repository root.
 
 ```sh
 pio run -d projects/ttgo-wifi-sensor
 pio run -d projects/ttgo-wifi-sensor -t upload --upload-port /dev/cu.usbserial-YOUR_PORT
 ```
 
-The [merged firmware image](firmware/ttgo-wifi-sensor.bin) can also be flashed at offset `0x0`.
+The [merged firmware image](../../projects/ttgo-wifi-sensor/firmware/ttgo-wifi-sensor.bin) can also be flashed at offset `0x0`.
 
 ## Configure Wi-Fi
 

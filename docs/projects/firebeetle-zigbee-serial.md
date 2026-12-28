@@ -14,7 +14,7 @@ pio device monitor -d projects/firebeetle-zigbee-serial --port /dev/cu.usbmodem1
 
 Serial is configured for **115200 baud** over native USB. If the board needs manual download mode, hold BOOT, tap RST, then release BOOT. [DFRobot FireBeetle setup guide](https://wiki.dfrobot.com/dfr1075/docs/20703)
 
-For a fresh installation with esptool, the [combined firmware image](firmware/firebeetle-zigbee-serial.bin) goes at flash offset `0x0`. Use the PlatformIO upload command for updates that should preserve stored Zigbee state.
+For a fresh installation with esptool, the [combined firmware image](../../projects/firebeetle-zigbee-serial/firmware/firebeetle-zigbee-serial.bin) goes at flash offset `0x0`. Use the PlatformIO upload command for updates that should preserve stored Zigbee state.
 
 ## Pair and read
 
@@ -60,6 +60,6 @@ The FireBeetle also sends its measurements over 3.3 V UART. USB serial keeps the
 
 Power both boards through their own USB connections and leave the power pins and FireBeetle RX unconnected. The LMS listens at 115200 baud, 8N1. The wiring uses the FireBeetle pin labeled **TX**. [DFRobot pinout](https://wiki.dfrobot.com/dfr1075/)
 
-From the greenhouse repository root, build the touchscreen firmware with `pio run -e lms-esp32v2-zigbee-uart-proxy`. It keeps the LMS Wi-Fi settings, touchscreen layout, history, temperature limits, and Pushover alerts. Follow the [LMS Wi-Fi setup instructions](../../README.md) if needed. Pair the thermometer at the FireBeetle. The LMS dashboard shows received temperatures and humidity and distinguishes a missing UART link from a silent thermometer.
+From the greenhouse repository root, build the touchscreen firmware with `pio run -e lms-esp32v2-zigbee-uart-proxy`. It keeps the LMS Wi-Fi settings, touchscreen layout, history, temperature limits, and Pushover alerts. Follow the [LMS Wi-Fi setup instructions](../setup.md) if needed. Pair the thermometer at the FireBeetle. The LMS dashboard shows received temperatures and humidity and distinguishes a missing UART link from a silent thermometer.
 
 The UART uses short, newline-terminated frames such as `GHZ1,T,2260` for 22.60 °C or `GHZ1,H,4100` for 41.00% RH. The FireBeetle sends a heartbeat every 15 seconds while its coordinator is ready, including while a sensor sleeps.

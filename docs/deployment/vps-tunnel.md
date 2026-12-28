@@ -7,7 +7,7 @@ Supported targets are `lilygo-wrover-ble-proxy`, `m5stack-core2-ble-proxy`, `esp
 ## On the VPS
 
 1. Point `pt.ste7an.nl` at the VPS. Make TCP port 7777 available for HTTPS and port 80 available for Caddy's Let's Encrypt HTTP-01 certificate validation. The stack serves the dashboard and device tunnel on 7777.
-2. Run these commands from this directory. The Caddy command prompts for your browser password. Use a strong password that differs from the device token.
+2. Run these commands from [`deploy/tunnel`](../../deploy/tunnel) on the VPS. The Caddy command prompts for your browser password. Use a strong password that differs from the device token.
 
    ```sh
    umask 077
@@ -27,7 +27,7 @@ Supported targets are `lilygo-wrover-ble-proxy`, `m5stack-core2-ble-proxy`, `esp
 
 Use the existing-certificate override with Docker Compose 2.24.4 or newer. It publishes only port 7777 and leaves the existing web server in place. Keep your current `.env`.
 
-1. In this directory on the VPS, create `tls/` with mode 700. Copy the full certificate chain for `pt.ste7an.nl` to `tls/fullchain.pem` and its matching private key to `tls/privkey.pem`. Keep the key readable only by its owner. Use a valid Let's Encrypt certificate compatible with the ESP32's ISRG Root X1 trust anchor.
+1. In `deploy/tunnel` on the VPS, create `tls/` with mode 700. Copy the full certificate chain for `pt.ste7an.nl` to `tls/fullchain.pem` and its matching private key to `tls/privkey.pem`. Keep the key readable only by its owner. Use a valid Let's Encrypt certificate compatible with the ESP32's ISRG Root X1 trust anchor.
 2. Start the stack with both Compose files.
 
    ```sh
@@ -38,11 +38,11 @@ The service that issued the certificate still handles renewal. After renewal, re
 
 ### Use an existing Traefik instead of Caddy
 
-Use [docker-compose.traefik.yaml](docker-compose.traefik.yaml) as a standalone Compose file. It joins the external `proxy` network and uses Traefik's `websecure` entrypoint on 443. It publishes no host ports.
+Use [docker-compose.traefik.yaml](../../deploy/tunnel/docker-compose.traefik.yaml) as a standalone Compose file. It joins the external `proxy` network and uses Traefik's `websecure` entrypoint on 443. It publishes no host ports.
 
 1. Point `greenhouse.ste7an.nl` at the VPS and set `TUNNEL_DOMAIN=greenhouse.ste7an.nl` in your existing `.env`. You can reuse the browser username, bcrypt hash, and ESP32 token. Keep the hash single-quoted. This Compose file sets the relay port to 443 regardless of the previous Caddy port.
 2. Use the same TLS setup as your other `websecure` routes. The two greenhouse routers inherit the entrypoint's TLS configuration. If your Traefik config enables TLS per router, give both routers a `traefik.http.routers.<router>.tls: "true"` label, using `greenhouse-device` and `greenhouse-dashboard` in place of `<router>`. If Traefik needs to issue a certificate for this hostname and the entrypoint has no default resolver, set `traefik.http.routers.<router>.tls.certresolver` on both routers to your existing Let's Encrypt resolver name. The ESP32 firmware trusts certificates chaining to ISRG Root X1.
-3. Start the relay from this directory. Use the same Compose project name as your prior attempt to reuse the relay container configuration.
+3. Start the relay from `deploy/tunnel`. Use the same Compose project name as your prior attempt to reuse the relay container configuration.
 
    ```sh
    docker compose -f docker-compose.traefik.yaml up -d --build

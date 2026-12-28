@@ -1,6 +1,6 @@
 # Greenhouse firmware implementation guide
 
-[README and installation instructions](README.md) · [Original design notes](greenhouse-sensor-design.md)
+[README and installation instructions](setup.md) · [Original design notes](greenhouse-sensor-design.md)
 
 This guide describes the firmware in this repository. The two CYD builds share a dashboard, display, settings store, history, and notification worker. Each build selects one source of temperature readings.
 
@@ -17,7 +17,7 @@ This guide describes the firmware in this repository. The two CYD builds share a
 | `m5stack-core2-sensor` | ESP-NOW sensor | DS18B20 on Core2 Port A, M5Unified status display |
 | `lms-esp32` | ESP-NOW sensor | DS18B20 on GPIO14 and timed deep sleep |
 
-[platformio.ini](platformio.ini) uses the Arduino framework. The CYD, Core2, TTGO, and LMS environments pin the Espressif32 platform to `7.1.3`. The FireBeetle environment pins pioarduino `55.03.38-1` for Arduino 3.3.8 and native Zigbee coordinator support. Its source filter includes the shared settings and web login code, and `GREENHOUSE_ZIGBEE_SENSOR` selects the Zigbee gateway. The Bluetooth environment inherits the CYD target and adds `GREENHOUSE_BLE_SENSOR`. The simulated probe adds `GREENHOUSE_SIMULATED_PROBE`.
+[platformio.ini](../platformio.ini) uses the Arduino framework. The CYD, Core2, TTGO, and LMS environments pin the Espressif32 platform to `7.1.3`. The FireBeetle environment pins pioarduino `55.03.38-1` for Arduino 3.3.8 and native Zigbee coordinator support. Its source filter includes the shared settings and web login code, and `GREENHOUSE_ZIGBEE_SENSOR` selects the Zigbee gateway. The Bluetooth environment inherits the CYD target and adds `GREENHOUSE_BLE_SENSOR`. The simulated probe adds `GREENHOUSE_SIMULATED_PROBE`.
 
 | Component | Signal or interface | Pin or implementation |
 | --- | --- | --- |
@@ -32,25 +32,25 @@ This guide describes the firmware in this repository. The two CYD builds share a
 | Core2 DS18B20 | Port A data | GPIO32 |
 | LMS-ESP32 DS18B20 | 1-Wire data | GPIO14 |
 
-The [README](README.md#wire-the-ttgo-probe) covers probe wiring, the pull-up, and board-specific setup. The BLE target is for the Xiaomi **LYWSDCGQ/01ZM**, advertised as **MJ_HT_V1**. The monitor supplies temperature, humidity, and battery data in its original MiBeacon broadcasts. [Xiaomi model specifications](https://www.mi.com/uk/mi-temperature-and-humidity-monitor/) · [MJ_HT_V1 model reference](https://esphome.io/components/sensor/xiaomi_ble/#lywsdcgq)
+The [README](setup.md#wire-the-ttgo-probe) covers probe wiring, the pull-up, and board-specific setup. The BLE target is for the Xiaomi **LYWSDCGQ/01ZM**, advertised as **MJ_HT_V1**. The monitor supplies temperature, humidity, and battery data in its original MiBeacon broadcasts. [Xiaomi model specifications](https://www.mi.com/uk/mi-temperature-and-humidity-monitor/) · [MJ_HT_V1 model reference](https://esphome.io/components/sensor/xiaomi_ble/#lywsdcgq)
 
 ## Source map and runtime
 
 | Source | Responsibility |
 | --- | --- |
-| [Gateway main](src/gateway/main.cpp) | Board startup, network state, sensor source, settings handlers, alarm decisions, and display updates |
-| [Gateway pages](src/gateway/Pages.cpp) | HTML, CSS, and JavaScript for the settings page and live history dashboard |
-| [CYD display driver](src/gateway/CydDisplay.cpp) | LovyanGFX panel and backlight setup, CST820 touch sampling, and coordinate conversion |
-| [Bluetooth adapter](src/gateway/BleThermometers.cpp) | BLE startup, GAP callbacks, MiBeacon decoding, and discovery cache |
-| [Zigbee adapter](src/gateway/ZigbeeThermometer.cpp) | ESP32-C6 coordinator, timed commissioning, Aqara attribute decoding, and measurement queue |
-| [History](src/gateway/History.cpp) | LittleFS mounting, on-flash records, memory ring, and history clearing |
-| [Pushover worker](src/gateway/Pushover.cpp) | Queued HTTPS requests and delivery results |
-| [Sensor main](src/sensor/main.cpp) | Probe conversion, sampling, radio delivery, retries, sensor display, and sleep |
-| [Sensor setup portal](src/sensor/SetupPortal.cpp) | Temporary setup Wi-Fi, web forms, and pairing initiation on the sensor |
-| [Secure radio](src/shared/SecureRadio.cpp) | ESP-NOW datagram transport, Mbed TLS DTLS sessions, and RSSI |
-| [Pairing](src/shared/PairingSetup.cpp) | Password-authenticated enrollment and staged pairing |
-| [Radio settings](src/shared/RadioSettings.cpp) | Preferences storage, startup defaults, and USB maintenance commands |
-| [Setup Wi-Fi](src/shared/SetupWifi.cpp) / [Web login](src/shared/WebLogin.cpp) | Network names, QR contents, portal redirects, and shared authentication |
+| [Gateway main](../src/gateway/main.cpp) | Board startup, network state, sensor source, settings handlers, alarm decisions, and display updates |
+| [Gateway pages](../src/gateway/Pages.cpp) | HTML, CSS, and JavaScript for the settings page and live history dashboard |
+| [CYD display driver](../src/gateway/CydDisplay.cpp) | LovyanGFX panel and backlight setup, CST820 touch sampling, and coordinate conversion |
+| [Bluetooth adapter](../src/gateway/BleThermometers.cpp) | BLE startup, GAP callbacks, MiBeacon decoding, and discovery cache |
+| [Zigbee adapter](../src/gateway/ZigbeeThermometer.cpp) | ESP32-C6 coordinator, timed commissioning, Aqara attribute decoding, and measurement queue |
+| [History](../src/gateway/History.cpp) | LittleFS mounting, on-flash records, memory ring, and history clearing |
+| [Pushover worker](../src/gateway/Pushover.cpp) | Queued HTTPS requests and delivery results |
+| [Sensor main](../src/sensor/main.cpp) | Probe conversion, sampling, radio delivery, retries, sensor display, and sleep |
+| [Sensor setup portal](../src/sensor/SetupPortal.cpp) | Temporary setup Wi-Fi, web forms, and pairing initiation on the sensor |
+| [Secure radio](../src/shared/SecureRadio.cpp) | ESP-NOW datagram transport, Mbed TLS DTLS sessions, and RSSI |
+| [Pairing](../src/shared/PairingSetup.cpp) | Password-authenticated enrollment and staged pairing |
+| [Radio settings](../src/shared/RadioSettings.cpp) | Preferences storage, startup defaults, and USB maintenance commands |
+| [Setup Wi-Fi](../src/shared/SetupWifi.cpp) / [Web login](../src/shared/WebLogin.cpp) | Network names, QR contents, portal redirects, and shared authentication |
 
 The gateway runs Arduino `setup()` and `loop()`. Setup initializes display and radio hardware, opens Preferences and history, starts the notification worker and web server, and starts the network connection. The loop services Wi-Fi, the chosen sensor source, web requests, notifications, and the display. The source selection is a build flag.
 
@@ -61,7 +61,7 @@ The gateway runs Arduino `setup()` and `loop()`. Setup initializes display and r
 
 ### FireBeetle Zigbee runtime
 
-The FireBeetle closes its setup access point before starting an ESP Zigbee SDK coordinator on the internal IEEE 802.15.4 radio. A new network starts on Zigbee channel 25 if the home Wi-Fi channel is 1–6, or Zigbee channel 11 otherwise. The stack restores the existing network on later boots and holds Zigbee data in `zb_storage` and `zb_fct` on the [FireBeetle partition map](partitions/firebeetle-c6-zigbee.csv). The gateway saves Wi-Fi and application settings in `ghsettings`, serves HTTP over station Wi-Fi, and advertises the same hostname via mDNS.
+The FireBeetle closes its setup access point before starting an ESP Zigbee SDK coordinator on the internal IEEE 802.15.4 radio. A new network starts on Zigbee channel 25 if the home Wi-Fi channel is 1–6, or Zigbee channel 11 otherwise. The stack restores the existing network on later boots and holds Zigbee data in `zb_storage` and `zb_fct` on the [FireBeetle partition map](../partitions/firebeetle-c6-zigbee.csv). The gateway saves Wi-Fi and application settings in `ghsettings`, serves HTTP over station Wi-Fi, and advertises the same hostname via mDNS.
 
 Joining opens for two minutes when a settings form submits a valid CSRF token to `/settings/zigbee`. The coordinator logs permit-join changes and device announcements. From endpoint 1 it reads the Basic cluster model identifier or accepts it in a report. It retries the model request for a newly announced sensor and buffers readings while identifying it. On `lumi.weather`, the gateway stores the source IEEE address in Preferences and closes joining. Subsequent reports are matched by IEEE address, which remains valid if the sensor changes its Zigbee short address.
 
@@ -83,7 +83,7 @@ The setup password defaults to `admin123`. `setupWifiQr()` builds a phone-friend
 
 ### Authentication and forms
 
-The captive landing page provides a link to settings. The FireBeetle and both CYD builds serve configuration, history, and the dashboard without a web login. They check CSRF tokens on settings changes. The TTGO uses the shared HTTP Digest helper in [WebLogin.cpp](src/shared/WebLogin.cpp), with username `admin` and default web password `admin`.
+The captive landing page provides a link to settings. The FireBeetle and both CYD builds serve configuration, history, and the dashboard without a web login. They check CSRF tokens on settings changes. The TTGO uses the shared HTTP Digest helper in [WebLogin.cpp](../src/shared/WebLogin.cpp), with username `admin` and default web password `admin`.
 
 | Credential | Used for | Format |
 | --- | --- | --- |
@@ -101,11 +101,11 @@ On a cold start, `startSensor()` checks the startup button and accepts serial ma
 
 ### Enrollment and on-air transport
 
-[PairingSetup.cpp](src/shared/PairingSetup.cpp) controls enrollment. The gateway opens a five-minute window through **Sensor pairing**. The sensor searches channels beginning with its preferred channel. `Find` and `Ready` establish the channel and target. `Start` and `Reply` run CPace. `Confirm` and `Saved` confirm the peer and persistence. Enrollment uses the [vendored CPace library](lib/CPace/README.md) and stores a derived 32-byte radio credential together with the station MAC.
+[PairingSetup.cpp](../src/shared/PairingSetup.cpp) controls enrollment. The gateway opens a five-minute window through **Sensor pairing**. The sensor searches channels beginning with its preferred channel. `Find` and `Ready` establish the channel and target. `Start` and `Reply` run CPace. `Confirm` and `Saved` confirm the peer and persistence. Enrollment uses the [vendored CPace library](../lib/CPace/README.md) and stores a derived 32-byte radio credential together with the station MAC.
 
 The TTGO stages the new pairing before sending its confirmation. It can promote the staged pairing after receiving the saved receipt or after succeeding with its first authenticated reading. This preserves a recovery path when the final pairing receipt is lost. During normal measurement, the sensor tries the staged pairing before its previous pairing.
 
-Normal traffic uses DTLS 1.2 with Mbed TLS and an ephemeral ECDHE-PSK configuration. The gateway acts as the DTLS server. `SecureRadio` sends each DTLS datagram as an ESP-NOW unicast frame and handles receive queuing. The serial PSK provisioning path can also use authenticated discovery to resolve the peer address. [Message structures](include/Greenhouse.h) · [Radio transport implementation](src/shared/SecureRadio.cpp)
+Normal traffic uses DTLS 1.2 with Mbed TLS and an ephemeral ECDHE-PSK configuration. The gateway acts as the DTLS server. `SecureRadio` sends each DTLS datagram as an ESP-NOW unicast frame and handles receive queuing. The serial PSK provisioning path can also use authenticated discovery to resolve the peer address. [Message structures](../include/Greenhouse.h) · [Radio transport implementation](../src/shared/SecureRadio.cpp)
 
 ### Reading and ACK cycle
 
@@ -127,7 +127,7 @@ RSSI comes from the Wi-Fi receive metadata attached to matching management frame
 
 ### Probe, battery, and sleep
 
-[Sensor main](src/sensor/main.cpp) checks for a DS18B20 family address, starts an 11-bit conversion with the DallasTemperature library, waits for completion, and converts the result to hundredths of °C. Missing devices or out-of-range values produce the missing-probe sentinel. The test target substitutes a constant and identifies that measurement as simulated in the UI and serial output.
+[Sensor main](../src/sensor/main.cpp) checks for a DS18B20 family address, starts an 11-bit conversion with the DallasTemperature library, waits for completion, and converts the result to hundredths of °C. Missing devices or out-of-range values produce the missing-probe sentinel. The test target substitutes a constant and identifies that measurement as simulated in the UI and serial output.
 
 The TTGO enables its battery divider for 25 ms, averages eight calibrated ADC reads, and doubles the result to recover the battery voltage. Measurements from 2,500 to 4,500 mV are stored as voltage. The USB charger can affect the terminal measurement. [TTGO hardware schematic](https://github.com/Xinyuan-LilyGO/TTGO-T-Display/blob/master/T-Display.pdf)
 
@@ -137,7 +137,7 @@ The TTGO tracks its sample deadline independently from the display deadline. It 
 
 ### ESP32 controller startup
 
-[The Bluetooth adapter](src/gateway/BleThermometers.cpp) configures Bluedroid and registers an ESP-IDF GAP callback for continuous passive scanning. Three startup choices matter on the CYD.
+[The Bluetooth adapter](../src/gateway/BleThermometers.cpp) configures Bluedroid and registers an ESP-IDF GAP callback for continuous passive scanning. Three startup choices matter on the CYD.
 
 1. `btInUse()` tells the Arduino core to preserve Bluetooth controller memory.
 2. The controller runs in explicit BLE mode from initialization through enable. Classic Bluetooth controller memory can be released before starting it.
@@ -164,7 +164,7 @@ The decoder keeps track of valid values by advertiser address. The cache keeps t
 
 ### CYD flash partitions
 
-Both CYD builds use [cyd-proxy.csv](partitions/cyd-proxy.csv). The 4 MiB target uses a 2 MiB factory application partition.
+Both CYD builds use [cyd-proxy.csv](../partitions/cyd-proxy.csv). The 4 MiB target uses a 2 MiB factory application partition.
 
 | Partition | Offset | Size | Purpose |
 | --- | --- | --- | --- |
@@ -173,7 +173,7 @@ Both CYD builds use [cyd-proxy.csv](partitions/cyd-proxy.csv). The 4 MiB target 
 | `ghsettings` | `0x250000` | `0x5000` (20 KiB) | Gateway application settings and radio settings |
 | `ghhistory` | `0x255000` | `0x60000` (384 KiB) | LittleFS history volume |
 
-The Core2 proxy has its own [partition table](partitions/core2-gateway.csv). The TTGO and LMS targets use [gateway.csv](partitions/gateway.csv) and default NVS for sensor settings. On a CYD with the matching table already installed, updating the application preserves the settings and history partitions. Use the PlatformIO target for the board and keep the partition table matched to that target when installing it on a fresh board.
+The Core2 proxy has its own [partition table](../partitions/core2-gateway.csv). The TTGO and LMS targets use [gateway.csv](../partitions/gateway.csv) and default NVS for sensor settings. On a CYD with the matching table already installed, updating the application preserves the settings and history partitions. Use the PlatformIO target for the board and keep the partition table matched to that target when installing it on a fresh board.
 
 ### Preferences namespaces and reset
 
@@ -189,9 +189,9 @@ The CYD's physical reset gesture creates a pending marker, clears both applicati
 
 ### Binary history
 
-[History.cpp](src/gateway/History.cpp) mounts the existing LittleFS history volume and formats an erased volume on first use. Record writes use `fwrite`, `fflush`, and `fsync`. At 1,008 records in `/current.bin`, the code rotates it to `/previous.bin` and starts a new current file. The BLE build reads history directly from flash to free about 24 KB of internal RAM for HTTPS. The other builds cache records in a ring, trying PSRAM first and then the regular heap. Both paths expose the latest 1,008 entries. A partial trailing record is skipped and a subsequent write replaces it.
+[History.cpp](../src/gateway/History.cpp) mounts the existing LittleFS history volume and formats an erased volume on first use. Record writes use `fwrite`, `fflush`, and `fsync`. At 1,008 records in `/current.bin`, the code rotates it to `/previous.bin` and starts a new current file. The BLE build reads history directly from flash to free about 24 KB of internal RAM for HTTPS. The other builds cache records in a ring, trying PSRAM first and then the regular heap. Both paths expose the latest 1,008 entries. A partial trailing record is skipped and a subsequent write replaces it.
 
-[History.h](src/gateway/History.h) defines a **24-byte** `Reading` shared by both builds.
+[History.h](../src/gateway/History.h) defines a **24-byte** `Reading` shared by both builds.
 
 | Field | Type and encoding |
 | --- | --- |
@@ -215,7 +215,7 @@ While time is unset, readings are stored with uptime. If the gateway obtains a v
 
 ## Browser dashboard and web routes
 
-The gateway streams an embedded dashboard from [Pages.cpp](src/gateway/Pages.cpp), including the stylesheet and JavaScript. The browser loads `/api/history` once, then checks the smaller `/api/status` response about every two seconds. Live readings update on each check. It fetches history again when the gateway restarts, saved readings change, or the clock becomes available to resolve earlier timestamps. **Temperature**, **Humidity**, and **Battery** use a shared canvas renderer with the active measurement's units. The ESP-NOW dashboard offers battery voltage. On the Bluetooth dashboard, the battery plot uses percentage and the table can still display older TTGO voltage entries.
+The gateway streams an embedded dashboard from [Pages.cpp](../src/gateway/Pages.cpp), including the stylesheet and JavaScript. The browser loads `/api/history` once, then checks the smaller `/api/status` response about every two seconds. Live readings update on each check. It fetches history again when the gateway restarts, saved readings change, or the clock becomes available to resolve earlier timestamps. **Temperature**, **Humidity**, and **Battery** use a shared canvas renderer with the active measurement's units. The ESP-NOW dashboard offers battery voltage. On the Bluetooth dashboard, the battery plot uses percentage and the table can still display older TTGO voltage entries.
 
 The presets calculate a time range relative to the browser clock, or show **All history**. Dragging across the plot or using the zoom buttons selects a narrower absolute time window. The table follows the time selection and zoom. The selected zoom is retained during automatic refresh. The renderer breaks a line across missing values and sampling gaps exceeding three configured intervals. The **Clear history** button applies to all stored readings regardless of the current time selection.
 
@@ -256,15 +256,15 @@ The **Temperature limits** checkboxes control the temperature notification arms.
 
 The ILI9341 driver uses LovyanGFX. `readTap()` polls the CST820 separately over I²C. It converts the portrait touch coordinates to the rotated display coordinates and debounces repeated events. The CYD uses a dirty-row status redraw and turns its backlight off after ten seconds. The first tap wakes the screen. On a QR screen the full-width **Back** footer returns to the dashboard.
 
-The [Pushover worker](src/gateway/Pushover.cpp) takes a job through a one-entry queue, URL-encodes the credentials and message, and posts to the Pushover HTTPS endpoint with an 8-second HTTP timeout. The gateway queues eligible test notifications and alarm transitions once it has Wi-Fi, a usable clock, and both credentials. HTTP 200 confirms delivery. Transient errors are retried after one minute. HTTP client-side errors wait an hour. Each queued job carries a configuration version so results from before a settings change are discarded. [Pushover Message API](https://pushover.net/api)
+The [Pushover worker](../src/gateway/Pushover.cpp) takes a job through a one-entry queue, URL-encodes the credentials and message, and posts to the Pushover HTTPS endpoint with an 8-second HTTP timeout. The gateway queues eligible test notifications and alarm transitions once it has Wi-Fi, a usable clock, and both credentials. HTTP 200 confirms delivery. Transient errors are retried after one minute. HTTP client-side errors wait an hour. Each queued job carries a configuration version so results from before a settings change are discarded. [Pushover Message API](https://pushover.net/api)
 
 ## Build, deployment, and verification
 
 ### Build and load a target
 
-Use the PlatformIO terminal with the commands in the [README](README.md#build-and-upload). The two CYD builds use the same compatible layout. The serial monitor runs at 115200 baud. On Windows, identify ports with `pio device list` and release any serial monitor that still holds the upload port. A normal CYD flash uses **BOOT held while tapping RESET** to enter download mode. The settings reset gesture presses **BOOT after releasing RESET** and is handled by the running application.
+Use the PlatformIO terminal with the commands in the [README](setup.md#build-and-upload). The two CYD builds use the same compatible layout. The serial monitor runs at 115200 baud. On Windows, identify ports with `pio device list` and release any serial monitor that still holds the upload port. A normal CYD flash uses **BOOT held while tapping RESET** to enter download mode. The settings reset gesture presses **BOOT after releasing RESET** and is handled by the running application.
 
-The optional [USB maintenance tool](tools/pair-radio.py) configures ESP-NOW credentials or the sensor's fallback interval over serial. It uses Python with `pyserial` (included in the PlatformIO virtual environment). Use the serial ports of the corresponding boards.
+The optional [USB maintenance tool](../tools/pair-radio.py) configures ESP-NOW credentials or the sensor's fallback interval over serial. It uses Python with `pyserial` (included in the PlatformIO virtual environment). Use the serial ports of the corresponding boards.
 
 ```powershell
 & "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" .\tools\pair-radio.py --gateway COM13 --sensor COM14
