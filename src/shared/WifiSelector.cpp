@@ -38,11 +38,15 @@ void appendWifiSelector(String& page) {
 <select id="wifi-networks" disabled><option value="">Scan to list networks</option></select>
 <p id="wifi-scan-status" role="status"></p>
 <script>
-(() => {
+document.addEventListener('DOMContentLoaded', () => {
   const button = document.getElementById('scan-wifi');
   const list = document.getElementById('wifi-networks');
   const status = document.getElementById('wifi-scan-status');
   const fields = button.form.elements;
+  const showPassword = document.getElementById('show-wifi-password');
+  showPassword.addEventListener('change', () => {
+    fields.wifiPassword.type = showPassword.checked ? 'text' : 'password';
+  });
   list.addEventListener('change', () => {
     if (!list.value) return;
     const selected = list.options[list.selectedIndex];
@@ -85,7 +89,7 @@ void appendWifiSelector(String& page) {
       button.disabled = false;
     }
   });
-})();
+});
 </script>
 )HTML");
 }
@@ -136,6 +140,8 @@ void gh::appendWifiSettings(String& page, const __FlashStringHelper* action, con
   page += escapeWifiSsid(ssid);
   page += F("\"><label for=\"wifiPassword\">Wi-Fi password</label><input id=\"wifiPassword\" "
             "name=\"wifiPassword\" type=\"password\" maxlength=\"63\" autocomplete=\"new-password\">"
+            "<label><input type=\"checkbox\" id=\"show-wifi-password\" aria-controls=\"wifiPassword\" "
+            "autocomplete=\"off\"> Show Wi-Fi password</label>"
             "<label><input type=\"checkbox\" name=\"open\"");
   if (*ssid && !wifiPasswordSaved) page += F(" checked");
   page += F("> Open network</label><button>Save Wi-Fi</button></form></section>"

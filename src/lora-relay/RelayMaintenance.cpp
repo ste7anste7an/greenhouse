@@ -21,7 +21,6 @@ namespace {
 
 constexpr uint8_t MaintenanceButton = LEFT_BUTTON;  // S1 / GPIO0
 constexpr uint32_t HoldMs = 5000;
-constexpr uint32_t WifiConnectMs = 15000;
 constexpr uint32_t WifiRetryMs = 60000;
 constexpr char WifiConfigKey[] = "wifiConfig";
 struct RelayWifiConfig {
@@ -294,7 +293,7 @@ void maintainWifi(void*) {
           lastAttempt = now;
           connectStation();
         }
-        if (connecting && millis() - lastAttempt >= WifiConnectMs && !gh::wifiScanInProgress()) {
+        if (connecting && millis() - lastAttempt >= gh::TtgoLoraWifiConnectTimeoutMs && !gh::wifiScanInProgress()) {
           WiFi.disconnect();
           connecting = false;
         }

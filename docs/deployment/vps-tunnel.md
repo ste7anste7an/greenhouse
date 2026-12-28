@@ -4,6 +4,9 @@ The ESP32 opens a TLS WebSocket to your VPS. Caddy serves the existing greenhous
 
 Supported targets are `lilygo-wrover-ble-proxy`, `m5stack-core2-ble-proxy`, `esp32-cam-ble-proxy`, `ttgo-headless-ble-proxy`, and `ttgo-lora-gateway`.
 
+The [LoRa greenhouse technical guide](../lora-greenhouse-technical-guide.md)
+describes the two-gateway Traefik deployment and its tunnel protocol.
+
 ## On the VPS
 
 1. Point `pt.ste7an.nl` at the VPS. Make TCP port 7777 available for HTTPS and port 80 available for Caddy's Let's Encrypt HTTP-01 certificate validation. The stack serves the dashboard and device tunnel on 7777.
@@ -77,9 +80,9 @@ Once the ESP32 has Wi-Fi and has set its clock, its serial console reports `Remo
 
 ## Download firmware from the protected firmware server
 
-The `ttgo-lora-gateway-ota-v1-2` build adds **Settings → Online firmware update**. On the dashboard, choose a published firmware file and sign in to the firmware server with its download username and password. From gateway v1.7 and relay v1.6, the online updater uses that one password. After an online update boots successfully, the same password becomes the local OTA password (username `admin`) and, on the relay, authorizes the **Turn Wi-Fi off** form. The VPS relay forwards only the authenticated form. The gateway downloads the image over HTTPS directly from `https://firmware.ste7an.nl/greenhouse/`. From v1.4 onward, the web page and the TTGO display show download progress, verification, and restart status. The remote connection briefly drops during reboot. The greenhouse relay also keeps its tunnel open during the download from relay v1.7 onward.
+The `ttgo-lora-gateway-ota-v1-2` build adds **Settings → Online firmware update**. On the dashboard, choose a published firmware file and sign in to the firmware server with its download username and password. From gateway v1.7 and relay v1.6, the online updater uses that one password. After an online update boots successfully, the same password becomes the local OTA password (username `admin`) and, on the relay, authorizes the **Turn Wi-Fi off** form. The VPS relay forwards only the authenticated form. The gateway downloads the image over HTTPS directly from `https://firmware.ste7an.nl/greenhouse/`. From v1.4 onward, the web page and the TTGO display show download progress, verification, and restart status. The remote connection briefly drops during reboot. The greenhouse relay keeps its tunnel open during remote downloads from relay v1.7 onward.
 
-From v1.6, the remote update page offers a firmware dropdown. The Traefik relay serves the list from the read-only firmware directory mount. Set `TUNNEL_FIRMWARE_DIRECTORY` if the VPS firmware directory differs from the Compose default. The download server still requires its own credentials. From relay v1.17, enter the download credentials and click **Load firmware list** to populate the dropdown from the protected catalog on the LAN.
+From v1.6, the remote update page offers a firmware dropdown. The Traefik relay serves the list from the read-only firmware directory mount. Set `TUNNEL_FIRMWARE_DIRECTORY` if the VPS firmware directory differs from the Compose default. The download server still requires its own credentials. From relay v1.17, enter the download credentials and click **Load firmware list** to populate the dropdown from the protected catalog on the LAN. From relay v1.18, LAN-initiated list requests and downloads briefly pause the relay's tunnel to reuse TLS memory.
 
 Publish app-only images alongside `index.json` in the protected directory. The schema-1 catalog targets `ttgo-lora-gateway-ota` and lists each relative filename, size in bytes and SHA-256. Install v1.2 or newer to retain the online updater.
 

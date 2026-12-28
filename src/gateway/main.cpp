@@ -83,9 +83,11 @@
 
 namespace {
 
-constexpr uint32_t ConnectTimeout = 15000;
 #if defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
+constexpr uint32_t ConnectTimeout = gh::TtgoLoraWifiConnectTimeoutMs;
 uint32_t wifiSelectionSavedAt;
+#else
+constexpr uint32_t ConnectTimeout = 15000;
 #endif
 constexpr uint32_t ReconnectDelay = 60000;
 #ifndef GREENHOUSE_ESPNOW_SENSOR

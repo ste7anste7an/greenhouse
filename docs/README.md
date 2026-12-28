@@ -8,6 +8,9 @@
 The [LoRa gateway guide (Word)](installation/Greenhouse%20LoRa%20Gateway%20Guide.docx)
 covers wiring, initial configuration, daily use, and OTA updates.
 
+The [LoRa greenhouse technical guide](lora-greenhouse-technical-guide.md) covers
+the VPS, tunnel protocol, dashboard refresh, firmware storage, and USB commands.
+
 ## Setup and deployment
 
 - [Board setup, wiring, and firmware](setup.md)

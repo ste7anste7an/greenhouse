@@ -6,6 +6,8 @@ class WebServer;
 
 namespace gh {
 
+constexpr uint32_t TtgoLoraWifiConnectTimeoutMs = 30000;
+
 void connectToStrongestWifi(const char* ssid, const char* password);
 void appendWifiSettings(String& page, const __FlashStringHelper* action, const String& csrf,
                         const char* ssid, bool wifiPasswordSaved);
