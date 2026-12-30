@@ -4,16 +4,25 @@
 
 #include "Greenhouse.h"
 #include "TtgoDisplay.h"
+#include <math.h>
+#ifdef GREENHOUSE_FIRMWARE_PULL
+#include "../gateway/FirmwareUpdate.h"
+#endif
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
-#include "FirmwareUpdate.h"
 #include "RelayMaintenance.h"
 #include "RemoteTunnel.h"
-#include <math.h>
 #endif
 
 namespace {
 
+#ifdef GREENHOUSE_T190
+constexpr int RowHeight = 30;
+#else
 constexpr int RowHeight = 24;
+#endif
+#ifdef GREENHOUSE_T190_RELAY
+bool showingWifiDiagnostics;
+#endif
 lgfx::LGFX_Sprite rowBuffer;
 bool showingSetup;
 uint8_t drawnRows;
@@ -23,12 +32,101 @@ uint16_t tunnelStatusColor(bool connected, bool blinkOn) {
   return blinkOn ? TFT_YELLOW : 0;
 }
 
+enum class GraphicKind : uint8_t { None, BleBattery, HeaterStates, OtaProgress };
+
+struct RowGraphic {
+  constexpr RowGraphic(GraphicKind kind = GraphicKind::None, uint8_t value = 0, uint8_t phase = 0)
+      : kind(kind), value(value), phase(phase) {}
+  GraphicKind kind;
+  uint8_t value;
+  uint8_t phase;
+};
+
+uint8_t fanPhase(bool running) {
+  constexpr uint32_t FanStepMs = 200;
+  return running ? (millis() / FanStepMs) % 4 : 0;
+}
+
+void drawFan(int centerX, bool running, uint8_t phase) {
+  constexpr int CenterY = RowHeight / 2;
+  constexpr uint16_t MutedRing = 0x3186;
+  constexpr float Pi = 3.14159265f;
+  const uint16_t color = running ? TFT_GREEN : TFT_DARKGREY;
+  rowBuffer.drawCircle(centerX, CenterY, 10, running ? TFT_DARKGREEN : MutedRing);
+  const float rotation = running ? phase * (Pi / 6) : 0;
+  for (int blade = 0; blade < 3; ++blade) {
+    const float angle = rotation + blade * (2 * Pi / 3);
+    const float c = cosf(angle);
+    const float s = sinf(angle);
+    rowBuffer.fillTriangle(centerX + lroundf(c + s), CenterY + lroundf(s - c),
+                           centerX + lroundf(7 * c + 3 * s), CenterY + lroundf(7 * s - 3 * c),
+                           centerX + lroundf(5 * c - 4 * s), CenterY + lroundf(5 * s + 4 * c), color);
+  }
+  rowBuffer.fillCircle(centerX, CenterY, 2, color);
+}
+
+void drawBleBattery(uint8_t percent) {
+  constexpr int BodyWidth = 49;
+  constexpr int BodyHeight = 16;
+  constexpr int RightMargin = 6;
+  constexpr int TerminalWidth = 3;
+  const int left = rowBuffer.width() - RightMargin - TerminalWidth - BodyWidth;
+  constexpr int Top = (RowHeight - BodyHeight) / 2;
+  const bool known = percent <= 100;
+  const uint16_t outline = known ? TFT_LIGHTGREY : TFT_DARKGREY;
+  rowBuffer.drawRect(left, Top, BodyWidth, BodyHeight, outline);
+  rowBuffer.fillRect(left + BodyWidth, Top + 5, TerminalWidth, 6, outline);
+  rowBuffer.setTextSize(1);
+  rowBuffer.setTextColor(TFT_LIGHTGREY);
+  rowBuffer.drawString("BLE", left - 23, RowHeight / 2);
+  if (!known) {
+    rowBuffer.drawString("?", left + (BodyWidth - 6) / 2, RowHeight / 2);
+    return;
+  }
+  const int filled = (percent + 19) / 20;
+  const uint16_t color = percent <= 20 ? TFT_RED : percent <= 40 ? TFT_YELLOW : TFT_GREEN;
+  for (int segment = 0; segment < 5; ++segment) {
+    rowBuffer.fillRect(left + 3 + segment * 9, Top + 3, 7, BodyHeight - 6,
+                       segment < filled ? color : TFT_DARKGREY);
+  }
+}
+
+void drawHeaterStates(uint8_t outputs, uint8_t phase) {
+  constexpr int GroupWidth = 48;
+  constexpr int Gap = 5;
+  const int left = rowBuffer.width() - 6 - 2 * GroupWidth - Gap;
+  rowBuffer.setTextSize(1.25f);
+  for (unsigned heater = 0; heater < 2; ++heater) {
+    const uint8_t bit = 1U << heater;
+    const bool known = outputs & (bit << 2);
+    const bool on = known && (outputs & bit);
+    const int x = left + heater * (GroupWidth + Gap);
+    drawFan(x + 10, on, phase);
+    rowBuffer.setTextColor(on ? TFT_GREEN : TFT_LIGHTGREY);
+    char label[] = {'H', static_cast<char>('1' + heater), known ? '\0' : '?', '\0'};
+    rowBuffer.drawString(label, x + 24, RowHeight / 2);
+  }
+}
+
+void drawOtaBar(uint8_t percent) {
+  constexpr int Margin = 6;
+  constexpr int Height = 14;
+  constexpr int Top = (RowHeight - Height) / 2;
+  const int width = rowBuffer.width() - 2 * Margin;
+  rowBuffer.drawRect(Margin, Top, width, Height, TFT_LIGHTGREY);
+  if (percent <= 100) {
+    const int filled = (width - 4) * percent / 100;
+    if (filled) rowBuffer.fillRect(Margin + 2, Top + 2, filled, Height - 4, TFT_CYAN);
+  }
+}
+
 void drawRow(unsigned row, float size, uint16_t foreground, uint16_t background, const char* text,
-             uint16_t wifiIcon = 0, uint16_t tunnelIcon = 0) {
+             uint16_t wifiIcon = 0, uint16_t tunnelIcon = 0, RowGraphic graphic = {}) {
   static char previous[5][40]{};
   static uint16_t previousColor[5]{};
   static uint16_t previousWifiIcon[5]{};
   static uint16_t previousTunnelIcon[5]{};
+  static RowGraphic previousGraphic[5]{};
   if (showingSetup) {
     gh::ttgoDisplay().fillScreen(TFT_BLACK);
     showingSetup = false;
@@ -36,6 +134,8 @@ void drawRow(unsigned row, float size, uint16_t foreground, uint16_t background,
   const uint8_t rowBit = 1U << row;
   if ((drawnRows & rowBit) && foreground == previousColor[row] && previousWifiIcon[row] == wifiIcon &&
       previousTunnelIcon[row] == tunnelIcon &&
+      previousGraphic[row].kind == graphic.kind && previousGraphic[row].value == graphic.value &&
+      previousGraphic[row].phase == graphic.phase &&
       strcmp(previous[row], text) == 0) return;
 
   rowBuffer.fillSprite(background);
@@ -51,20 +151,25 @@ void drawRow(unsigned row, float size, uint16_t foreground, uint16_t background,
   rowBuffer.drawString(text, 6, textCenter);
   if (wifiIcon) {
     const int x = rowBuffer.width() - 16;
-    rowBuffer.drawLine(x - 9, 8, x, 4, wifiIcon);
-    rowBuffer.drawLine(x, 4, x + 9, 8, wifiIcon);
-    rowBuffer.drawLine(x - 6, 12, x, 9, wifiIcon);
-    rowBuffer.drawLine(x, 9, x + 6, 12, wifiIcon);
-    rowBuffer.drawLine(x - 3, 15, x, 13, wifiIcon);
-    rowBuffer.drawLine(x, 13, x + 3, 15, wifiIcon);
-    rowBuffer.fillCircle(x, 18, 1, wifiIcon);
+    constexpr int y = (RowHeight - 24) / 2;
+    rowBuffer.drawLine(x - 9, y + 8, x, y + 4, wifiIcon);
+    rowBuffer.drawLine(x, y + 4, x + 9, y + 8, wifiIcon);
+    rowBuffer.drawLine(x - 6, y + 12, x, y + 9, wifiIcon);
+    rowBuffer.drawLine(x, y + 9, x + 6, y + 12, wifiIcon);
+    rowBuffer.drawLine(x - 3, y + 15, x, y + 13, wifiIcon);
+    rowBuffer.drawLine(x, y + 13, x + 3, y + 15, wifiIcon);
+    rowBuffer.fillCircle(x, y + 18, 1, wifiIcon);
   }
   if (tunnelIcon) {
     const int x = rowBuffer.width() - (wifiIcon ? 43 : 16);
-    rowBuffer.drawRoundRect(x - 11, 8, 10, 8, 4, tunnelIcon);
-    rowBuffer.drawRoundRect(x + 2, 8, 10, 8, 4, tunnelIcon);
-    rowBuffer.drawFastHLine(x - 5, 11, 11, tunnelIcon);
+    constexpr int y = (RowHeight - 24) / 2;
+    rowBuffer.drawRoundRect(x - 11, y + 8, 10, 8, 4, tunnelIcon);
+    rowBuffer.drawRoundRect(x + 2, y + 8, 10, 8, 4, tunnelIcon);
+    rowBuffer.drawFastHLine(x - 5, y + 11, 11, tunnelIcon);
   }
+  if (graphic.kind == GraphicKind::BleBattery) drawBleBattery(graphic.value);
+  if (graphic.kind == GraphicKind::HeaterStates) drawHeaterStates(graphic.value, graphic.phase);
+  if (graphic.kind == GraphicKind::OtaProgress) drawOtaBar(graphic.value);
 #ifdef GREENHOUSE_WIFI_GATEWAY_VERSION
   if (row == 4) {
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
@@ -84,6 +189,7 @@ void drawRow(unsigned row, float size, uint16_t foreground, uint16_t background,
   previousColor[row] = foreground;
   previousWifiIcon[row] = wifiIcon;
   previousTunnelIcon[row] = tunnelIcon;
+  previousGraphic[row] = graphic;
   drawnRows |= rowBit;
 }
 
@@ -94,39 +200,21 @@ void formatConditions(int16_t temperature, uint16_t humidity, char (&temp)[14], 
   else strlcpy(rh, "--%", sizeof(rh));
 }
 
-void drawConditions(unsigned row, int16_t temperature, uint16_t humidity) {
+void drawConditions(unsigned row, int16_t temperature, uint16_t humidity, RowGraphic graphic = {}) {
   char temp[14];
   char rh[12];
   formatConditions(temperature, humidity, temp, rh);
   char text[32];
   snprintf(text, sizeof(text), "%s   %s", temp, rh);
-  drawRow(row, 2, TFT_WHITE, TFT_BLACK, text);
+  const float size = graphic.kind == GraphicKind::BleBattery && rowBuffer.width() == 240 ? 1.5f : 2.0f;
+  drawRow(row, size, TFT_WHITE, TFT_BLACK, text, 0, 0, graphic);
 }
 
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
-void drawFan(int centerX, bool running, uint8_t phase) {
-  constexpr int CenterY = RowHeight / 2;
-  constexpr uint16_t MutedRing = 0x3186;
-  constexpr float Pi = 3.14159265f;
-  const uint16_t color = running ? TFT_GREEN : TFT_DARKGREY;
-  rowBuffer.drawCircle(centerX, CenterY, 10, running ? TFT_DARKGREEN : MutedRing);
-  const float rotation = running ? phase * (Pi / 6) : 0;
-  for (int blade = 0; blade < 3; ++blade) {
-    const float angle = rotation + blade * (2 * Pi / 3);
-    const float c = cosf(angle);
-    const float s = sinf(angle);
-    rowBuffer.fillTriangle(centerX + lroundf(c + s), CenterY + lroundf(s - c),
-                           centerX + lroundf(7 * c + 3 * s), CenterY + lroundf(7 * s - 3 * c),
-                           centerX + lroundf(5 * c - 4 * s), CenterY + lroundf(5 * s + 4 * c), color);
-  }
-  rowBuffer.fillCircle(centerX, CenterY, 2, color);
-}
-
 void drawRelayConditions(int16_t temperature, uint16_t humidity, uint8_t heaterOnMask) {
   constexpr unsigned Row = 1;
   constexpr uint8_t RowBit = 1U << Row;
-  constexpr uint32_t FanStepMs = 200;
-  const uint8_t phase = heaterOnMask ? (millis() / FanStepMs) % 4 : 0;
+  const uint8_t phase = fanPhase(heaterOnMask);
   static int16_t previousTemp;
   static uint16_t previousHumidity;
   static uint8_t previousMask;
@@ -150,6 +238,37 @@ void drawRelayConditions(int16_t temperature, uint16_t humidity, uint8_t heaterO
   previousMask = heaterOnMask;
   previousPhase = phase;
   drawnRows |= RowBit;
+}
+#endif
+
+#ifdef GREENHOUSE_T190_RELAY
+void drawWifiDiagnostics(const gh::RelayMaintenanceWifi& wifi) {
+  const bool active = gh::relayWifiDiagnosticsVisible();
+  if (active != showingWifiDiagnostics) {
+    showingWifiDiagnostics = active;
+    showingSetup = false;
+    drawnRows = 0;
+    gh::ttgoDisplay().fillScreen(TFT_BLACK);
+  }
+  if (!active) return;
+
+  drawRow(0, 2, TFT_WHITE, TFT_DARKGREEN, "Wi-Fi diagnostics");
+  drawRow(1, 1.5f, wifi.connected ? TFT_GREEN : TFT_YELLOW, TFT_BLACK,
+          wifi.ssid[0] ? wifi.ssid : wifi.enabled ? "Connecting to Wi-Fi" : "Maintenance Wi-Fi off");
+  drawRow(2, 2, TFT_WHITE, TFT_BLACK, wifi.ip[0] ? wifi.ip : "No IP address");
+  char text[40];
+  if (wifi.connected) {
+    snprintf(text, sizeof(text), "%ld dBm   Channel %ld", static_cast<long>(wifi.rssi),
+             static_cast<long>(wifi.channel));
+  } else if (wifi.enabled && wifi.disconnectReason) {
+    snprintf(text, sizeof(text), "Disconnect reason %u", wifi.disconnectReason);
+  } else {
+    strlcpy(text, wifi.setup ? "Setup access point" : "Hold button 5s to toggle", sizeof(text));
+  }
+  drawRow(3, 1.5f, TFT_CYAN, TFT_BLACK, text);
+  const bool remote = gh::remoteTunnelConnected();
+  drawRow(4, 1.5f, remote ? TFT_GREEN : TFT_YELLOW, TFT_BLACK,
+          remote ? "Remote connected" : "Remote offline");
 }
 #endif
 
@@ -196,6 +315,10 @@ void gh::showTtgoLoraRelay(int16_t temperature, uint16_t humidity, int rssi, int
   uint16_t tunnelIcon = 0;
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
   const auto wifi = relayMaintenanceWifi();
+#ifdef GREENHOUSE_T190_RELAY
+  drawWifiDiagnostics(wifi);
+  if (showingWifiDiagnostics) return;
+#endif
   if (wifi.setup && !wifi.connected) {
     showTtgoLoraSetupWifi(relaySetupNetworkName());
     return;
@@ -276,23 +399,64 @@ void gh::showTtgoLoraRelay(int16_t temperature, uint16_t humidity, int rssi, int
   }
 }
 
+#ifdef GREENHOUSE_LORA_GATEWAY
+#ifdef GREENHOUSE_FIRMWARE_PULL
+void gh::showTtgoLoraGatewayUpdate(FirmwareDownloadProgress progress) {
+  using Phase = FirmwareDownloadPhase;
+  char status[24]{};
+  uint8_t percent = progress.percent;
+  switch (progress.phase) {
+    case Phase::Idle: return;
+    case Phase::Failed:
+      drawRow(4, 1.5f, TFT_RED, TFT_BLACK, "OTA failed");
+      return;
+    case Phase::Queued:
+    case Phase::Catalog:
+      strlcpy(status, "OTA connecting", sizeof(status));
+      percent = UnknownFirmwareUpdatePercent;
+      break;
+    case Phase::Downloading:
+      if (percent <= 100) snprintf(status, sizeof(status), "OTA writing %u%%", percent);
+      else strlcpy(status, "OTA writing", sizeof(status));
+      break;
+    case Phase::Verifying:
+      strlcpy(status, "OTA verifying", sizeof(status));
+      break;
+    case Phase::Restarting:
+      strlcpy(status, "OTA restarting", sizeof(status));
+      break;
+  }
+  drawRow(2, 1, TFT_CYAN, TFT_BLACK, "", 0, 0, {GraphicKind::OtaProgress, percent});
+  drawRow(4, 1.5f, TFT_CYAN, TFT_BLACK, status);
+}
+#endif
+
 void gh::showTtgoLoraGateway(const char* ip, const char* clock, int16_t temperature, uint16_t humidity,
-                            bool heard, bool online, bool remoteConnected,
-                            const char* updateStatus, bool updateFailed) {
+                            uint8_t batteryPercent, uint8_t heaterOutputs,
+                            bool heard, bool online, bool remoteConnected) {
   char text[40];
   snprintf(text, sizeof(text), "Wi-Fi   %s", clock);
   const uint16_t tunnelIcon = tunnelStatusColor(remoteConnected, millis() % 1000 < 500);
   drawRow(0, 2, TFT_WHITE, TFT_DARKGREEN, text, 0, tunnelIcon);
   drawRow(1, 2, TFT_CYAN, TFT_BLACK, *ip ? ip : "Connecting Wi-Fi");
-  drawConditions(2, temperature, humidity);
-  drawRow(3, 2, online ? TFT_GREEN : TFT_YELLOW, TFT_BLACK,
-          online ? "LoRa online" : heard ? "LoRa offline" : "Waiting for LoRa");
-  if (*updateStatus) {
-    drawRow(4, 1.5f, updateFailed ? TFT_RED : TFT_CYAN, TFT_BLACK, updateStatus);
-  } else {
-    drawRow(4, 1.5f, remoteConnected ? TFT_GREEN : TFT_RED, TFT_BLACK,
-            remoteConnected ? "Remote connected" : "Remote not connected");
+  const uint8_t knownOn = heaterOutputs & (heaterOutputs >> 2) & 3;
+  drawRow(3, rowBuffer.width() == 240 ? 1.5f : 2.0f, online ? TFT_GREEN : TFT_YELLOW, TFT_BLACK,
+          online ? "LoRa online" : heard ? "LoRa offline" : "LoRa waiting",
+          0, 0, {GraphicKind::HeaterStates, heaterOutputs, fanPhase(knownOn)});
+#ifdef GREENHOUSE_FIRMWARE_PULL
+  const auto progress = firmwareDownloadProgress();
+  if (progress.phase != FirmwareDownloadPhase::Idle) {
+    if (progress.phase == FirmwareDownloadPhase::Failed) {
+      drawConditions(2, temperature, humidity, {GraphicKind::BleBattery, batteryPercent});
+    }
+    showTtgoLoraGatewayUpdate(progress);
+    return;
   }
+#endif
+  drawConditions(2, temperature, humidity, {GraphicKind::BleBattery, batteryPercent});
+  drawRow(4, 1.5f, remoteConnected ? TFT_GREEN : TFT_RED, TFT_BLACK,
+          remoteConnected ? "Remote connected" : "Remote not connected");
 }
+#endif
 
 #endif

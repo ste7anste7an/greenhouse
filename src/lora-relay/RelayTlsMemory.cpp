@@ -1,4 +1,4 @@
-#ifdef GREENHOUSE_RELAY_MAINTENANCE
+#if defined(GREENHOUSE_RELAY_MAINTENANCE) && !defined(GREENHOUSE_UNIT_C6L)
 
 #include "RelayMaintenance.h"
 
@@ -55,7 +55,10 @@ void gh::reserveRelayTlsMemory() {
   // Reserve the two fixed-size TLS record buffers before the radio stacks fragment RAM.
   unsigned count = 0;
   for (void*& buffer : buffers) {
-    buffer = heap_caps_malloc(BufferSize, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+#ifdef GREENHOUSE_T190_RELAY
+    buffer = heap_caps_malloc(BufferSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
+    if (!buffer) buffer = heap_caps_malloc(BufferSize, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (buffer) ++count;
   }
   mbedtls_platform_set_calloc_free(allocateTls, freeTls);

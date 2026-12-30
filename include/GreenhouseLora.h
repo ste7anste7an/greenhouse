@@ -4,6 +4,8 @@
 
 namespace gh {
 
+enum class LoraDisplayLink : uint8_t { Waiting, Failed, Connected };
+
 constexpr uint32_t LoraReportIntervalMs = 30000;
 constexpr uint32_t LoraProbeIntervalMs = 10000;
 constexpr uint32_t LoraLinkTimeoutMs = 3 * LoraReportIntervalMs;

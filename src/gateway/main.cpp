@@ -52,8 +52,11 @@
 #define GREENHOUSE_WEB_LOGIN
 #include "WebLogin.h"
 #endif
-#if defined(GREENHOUSE_FIXED_WIFI) || (defined(GREENHOUSE_ESP32_PROXY) && __has_include("Esp32Wifi.local.h"))
-#include "Esp32Wifi.local.h"
+#ifndef GREENHOUSE_WIFI_DEFAULT_CONFIG
+#define GREENHOUSE_WIFI_DEFAULT_CONFIG "Esp32Wifi.local.h"
+#endif
+#if defined(GREENHOUSE_FIXED_WIFI) || (defined(GREENHOUSE_ESP32_PROXY) && __has_include(GREENHOUSE_WIFI_DEFAULT_CONFIG))
+#include GREENHOUSE_WIFI_DEFAULT_CONFIG
 #define GREENHOUSE_WIFI_DEFAULTS
 #elif defined(GREENHOUSE_WROVER_PROXY) && __has_include("WroverWifi.local.h")
 #include "WroverWifi.local.h"
@@ -777,28 +780,11 @@ void serviceLoraDisplay() {
   const String ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String();
   char clock[16] = "--:--:--";
   if (ntpSynchronized.load()) formatDisplayClock(clock);
-  char updateLine[24]{};
-  bool updateFailed = false;
-#ifdef GREENHOUSE_FIRMWARE_PULL
-  const auto progress = gh::firmwareDownloadProgress();
-  using Phase = gh::FirmwareDownloadPhase;
-  switch (progress.phase) {
-    case Phase::Idle: break;
-    case Phase::Queued:
-    case Phase::Catalog: strcpy(updateLine, "OTA connecting"); break;
-    case Phase::Downloading: snprintf(updateLine, sizeof(updateLine), "OTA download %u%%", progress.percent); break;
-    case Phase::Verifying: strcpy(updateLine, "OTA verifying"); break;
-    case Phase::Restarting: strcpy(updateLine, "OTA rebooting"); break;
-    case Phase::Failed:
-      strcpy(updateLine, "OTA failed");
-      updateFailed = true;
-      break;
-  }
-#endif
   gh::showTtgoLoraGateway(ip.c_str(), clock,
                          haveLiveReading ? latestLive.probe : gh::InvalidTemperature, bleHumidity,
-                         loraGateway.heard(), loraGateway.online(), gh::remoteTunnelConnected(),
-                         updateLine, updateFailed);
+                         loraGateway.reportOnline() ? loraGateway.latest().battery : gh::UnknownBatteryPercent,
+                         loraGateway.heaterOutputs(),
+                         loraGateway.heard(), loraGateway.online(), gh::remoteTunnelConnected());
 }
 #endif
 #elif defined(GREENHOUSE_BLE_SENSOR)

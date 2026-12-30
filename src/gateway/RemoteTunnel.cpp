@@ -6,7 +6,7 @@
 #define GREENHOUSE_TUNNEL_CONFIG "Esp32Tunnel.local.h"
 #endif
 
-#if defined(GREENHOUSE_REMOTE_TUNNEL)
+#if defined(GREENHOUSE_REMOTE_TUNNEL) && !defined(GREENHOUSE_UNIT_C6L)
 #include <esp_heap_caps.h>
 
 extern "C" void* __real_esp_mbedtls_mem_calloc(size_t count, size_t size);
@@ -27,9 +27,11 @@ extern "C" void* __wrap_esp_mbedtls_mem_calloc(size_t count, size_t size) {
 #include <Arduino.h>
 #include <WiFi.h>
 #include <atomic>
+#include <cerrno>
 #include <esp_websocket_client.h>
 #include <memory>
 #include <new>
+#include <sys/socket.h>
 #include <time.h>
 
 #include GREENHOUSE_TUNNEL_CONFIG
@@ -38,6 +40,13 @@ extern "C" void* __wrap_esp_mbedtls_mem_calloc(size_t count, size_t size) {
 namespace {
 
 constexpr size_t MaxRequest = 4096;
+#if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+constexpr size_t ResponseBlockSize = 3072;
+#else
+constexpr size_t ResponseBlockSize = 1024;
+#endif
+constexpr uint32_t TunnelTaskStackSize = 3072 + ResponseBlockSize;
+constexpr uint32_t ResponseFlushMs = 20;
 constexpr uint32_t RequestTimeoutMs = 10000;
 constexpr uint32_t ConnectTimeoutMs = 15000;
 constexpr time_t EarliestValidTime = 1704067200;  // 2024-01-01 UTC
@@ -119,27 +128,59 @@ void onSocketEvent(void*, esp_event_base_t, int32_t event, void* data) {
 
 bool forwardRequest(esp_websocket_client_handle_t socket, const Request& request) {
   WiFiClient http;
+#ifdef GREENHOUSE_UNIT_C6L
+  const IPAddress localServer(127, 0, 0, 1);
+#else
   // lwIP loops traffic addressed to the ESP's own station IP back to its HTTP server.
-  if (!http.connect(WiFi.localIP(), 80, 2000) ||
-      http.write(reinterpret_cast<const uint8_t*>(request.data), request.size) != request.size) {
+  const IPAddress localServer = WiFi.localIP();
+#endif
+  if (!http.connect(localServer, 80, 2000)) {
+#ifdef GREENHOUSE_UNIT_C6L
+    Serial.println("Remote tunnel could not connect to the local HTTP server.");
+#endif
+    return false;
+  }
+  if (http.write(reinterpret_cast<const uint8_t*>(request.data), request.size) != request.size) {
+#ifdef GREENHOUSE_UNIT_C6L
+    Serial.println("Remote tunnel could not write the local HTTP request.");
+#endif
     return false;
   }
 
-  char chunk[1024];
+  // Collect nearby HTTP writes so short chunk headers and trailers do not
+  // each require a separate WebSocket send.
+  char chunk[ResponseBlockSize];
+  size_t used = 0;
+  uint32_t chunkStartedAt = 0;
+  const auto flush = [&] {
+    if (!used) return true;
+    if (esp_websocket_client_send_bin(socket, chunk, used, SendTimeout) != static_cast<int>(used)) {
+      Serial.println("Remote tunnel could not send the HTTP response over WebSocket.");
+      return false;
+    }
+    used = 0;
+    return true;
+  };
   const uint32_t started = millis();
   while (!pauseRequested && !disconnected && millis() - started < RequestTimeoutMs) {
-    const int available = http.available();
-    if (available > 0) {
-      const int count = http.read(reinterpret_cast<uint8_t*>(chunk), min(available, static_cast<int>(sizeof(chunk))));
-      if (count <= 0 || esp_websocket_client_send_bin(socket, chunk, count, SendTimeout) != count) {
-        return false;
-      }
-    } else if (!http.connected()) {
-      return esp_websocket_client_send_text(socket, "end", 3, SendTimeout) == 3;
-    } else {
-      vTaskDelay(pdMS_TO_TICKS(10));
+    const int count = recv(http.fd(), chunk + used, sizeof(chunk) - used, MSG_DONTWAIT);
+    if (count == 0) {
+      return flush() && esp_websocket_client_send_text(socket, "end", 3, SendTimeout) == 3;
     }
+    const uint32_t now = millis();
+    if (count > 0) {
+      if (!used) chunkStartedAt = now;
+      used += count;
+    } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+      Serial.printf("Remote tunnel local HTTP read failed, errno %d.\r\n", errno);
+      return false;
+    }
+    if ((used == sizeof(chunk) || (used && now - chunkStartedAt >= ResponseFlushMs)) && !flush()) {
+      return false;
+    }
+    if (count < 0) vTaskDelay(pdMS_TO_TICKS(10));
   }
+  if (!pauseRequested && !disconnected) Serial.println("Remote tunnel timed out reading the local HTTP response.");
   return false;
 }
 
@@ -160,7 +201,7 @@ void runTunnel(void*) {
   // The frame handler reassembles messages across socket buffers.
   config.buffer_size = 1024;
 #else
-  config.buffer_size = 2048;
+  config.buffer_size = max<size_t>(2048, ResponseBlockSize);
 #endif
   config.task_stack = 6144;
 
@@ -256,7 +297,8 @@ void gh::startRemoteTunnel() {
     }
   }
   requests = xQueueCreate(1, sizeof(Request*));
-  if (!requests || xTaskCreate(runTunnel, "remote-tunnel", 4096, nullptr, 1, nullptr) != pdPASS) {
+  if (!requests ||
+      xTaskCreate(runTunnel, "remote-tunnel", TunnelTaskStackSize, nullptr, 1, nullptr) != pdPASS) {
     if (requests) {
       vQueueDelete(requests);
     }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <WebServer.h>
 
 namespace gh {
 
@@ -52,5 +53,56 @@ static inline void appendPageHead(String& page, const __FlashStringHelper* title
   page += title;
   page += FPSTR(PageStyleAndBody);
 }
+
+// Buffer the C6L's relay pages so its tunnel can forward a fixed-length response.
+// The other gateways keep their streamed responses to conserve internal RAM.
+class HtmlResponse {
+ public:
+  HtmlResponse(WebServer& web, size_t capacity) : web_(web) {
+    web_.sendHeader("Cache-Control", "no-store");
+#ifdef GREENHOUSE_UNIT_C6L
+    ready_ = body_.reserve(capacity);
+#else
+    (void)capacity;
+    web_.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    web_.send(200, ContentType, "");
+#endif
+  }
+
+  void sendContent(const String& content) { sendContent(content.c_str(), content.length()); }
+
+  void sendContent(const char* content, size_t length) {
+#ifdef GREENHOUSE_UNIT_C6L
+    if (ready_ && length) ready_ = body_.concat(content, length);
+#else
+    web_.sendContent(content, length);
+#endif
+  }
+
+  void sendContent_P(PGM_P content) {
+#ifdef GREENHOUSE_UNIT_C6L
+    sendContent(content, strlen_P(content));
+#else
+    web_.sendContent_P(content);
+#endif
+  }
+
+  void finish() {
+#ifdef GREENHOUSE_UNIT_C6L
+    if (ready_) web_.send(200, ContentType, body_);
+    else web_.send(503, "text/plain", "Not enough memory to render the page. Please retry.");
+#else
+    web_.sendContent("");
+#endif
+  }
+
+ private:
+  static constexpr const char* ContentType = "text/html; charset=utf-8";
+  WebServer& web_;
+#ifdef GREENHOUSE_UNIT_C6L
+  String body_;
+  bool ready_;
+#endif
+};
 
 }  // namespace gh

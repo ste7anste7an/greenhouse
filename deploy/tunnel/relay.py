@@ -12,6 +12,10 @@ from aiohttp import WSMsgType, web
 
 DEVICE_PATH = "/__tunnel"
 CATALOG_PATH = Path("/run/greenhouse/catalog/index.json")
+HOUSE_CATALOGS = {
+    "ttgo-lora-gateway-ota": CATALOG_PATH,
+    "heltec-t190-wifi-gateway": CATALOG_PATH.parent / "t190-gateway" / "index.json",
+}
 RELAY_DEVICE_PATH = "/__relay_tunnel"
 RELAY_PREFIX = "/relay"
 RELAY_GET_PATHS = {
@@ -178,10 +182,7 @@ class Relay:
             self.request_lock.release()
 
 
-async def firmware_catalog(request):
-    for_relay = request.path.startswith(RELAY_PREFIX + "/")
-    path = CATALOG_PATH.parent / "relay" / "index.json" if for_relay else CATALOG_PATH
-    target = "ttgo-lora-relay-ota" if for_relay else "ttgo-lora-gateway-ota"
+async def firmware_catalog(path, target):
     try:
         with path.open("rb") as catalog_file:
             raw = catalog_file.read(4097)
@@ -205,17 +206,26 @@ async def firmware_catalog(request):
         raise web.HTTPServiceUnavailable(text="The firmware catalog is unavailable.") from None
 
 
-def create_app(token, domain, relay_token=None):
+def create_app(token, domain, relay_token=None, gateway_target="ttgo-lora-gateway-ota"):
+    if gateway_target not in HOUSE_CATALOGS:
+        raise ValueError("TUNNEL_GATEWAY_TARGET must identify a supported house gateway")
     relay = Relay(token, domain)
     app = web.Application(client_max_size=MAX_REQUEST)
     app.router.add_get(DEVICE_PATH, relay.connect_device, allow_head=False)
-    app.router.add_get("/firmware/online/catalog", firmware_catalog)
+
+    async def house_catalog(_request):
+        return await firmware_catalog(HOUSE_CATALOGS[gateway_target], gateway_target)
+
+    app.router.add_get("/firmware/online/catalog", house_catalog)
     if relay_token:
         if hmac.compare_digest(token, relay_token):
             raise ValueError("The house gateway and greenhouse relay must use different device tokens")
         greenhouse = Relay(relay_token, domain, RELAY_PREFIX)
         app.router.add_get(RELAY_DEVICE_PATH, greenhouse.connect_device, allow_head=False)
-        app.router.add_get(RELAY_PREFIX + "/firmware/online/catalog", firmware_catalog)
+        async def relay_catalog(_request):
+            return await firmware_catalog(CATALOG_PATH.parent / "relay" / "index.json", "ttgo-lora-relay-ota")
+
+        app.router.add_get(RELAY_PREFIX + "/firmware/online/catalog", relay_catalog)
 
         async def open_relay(_request):
             raise web.HTTPPermanentRedirect(RELAY_PREFIX + "/")
@@ -231,7 +241,10 @@ if __name__ == "__main__":
     port = os.environ["TUNNEL_PORT"]
     authority = domain if port == "443" else f"{domain}:{port}"
     web.run_app(
-        create_app(os.environ["TUNNEL_DEVICE_TOKEN"], authority, os.getenv("TUNNEL_RELAY_TOKEN")),
+        create_app(
+            os.environ["TUNNEL_DEVICE_TOKEN"], authority, os.getenv("TUNNEL_RELAY_TOKEN"),
+            os.getenv("TUNNEL_GATEWAY_TARGET", "ttgo-lora-gateway-ota"),
+        ),
         host="0.0.0.0",
         port=8080,
         access_log=None,

@@ -12,7 +12,7 @@
 #include <esp_wifi.h>
 #endif
 
-#ifndef GREENHOUSE_RELAY_MAINTENANCE
+#if !defined(GREENHOUSE_RELAY_MAINTENANCE) || defined(GREENHOUSE_UNIT_C6L)
 // Arduino releases the controller memory at startup unless Bluetooth is in use.
 extern "C" bool btInUse() {
   return true;
@@ -125,12 +125,22 @@ void rememberAdvertisement(const gh::BleThermometer& observation) {
 }
 
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
+#ifdef GREENHOUSE_UNIT_C6L
+class RelayBleCallbacks final : public NimBLEScanCallbacks {
+  void onResult(const NimBLEAdvertisedDevice* device) override {
+    const auto& payload = device->getPayload();
+    gh::BleThermometer observation;
+    if (!gh::readBleAdvertisement(payload.data(), payload.size(), observation)) return;
+    const auto address = device->getAddress();
+    const auto* native = address.getBase()->val;
+#else
 class RelayBleCallbacks final : public NimBLEAdvertisedDeviceCallbacks {
   void onResult(NimBLEAdvertisedDevice* device) override {
     gh::BleThermometer observation;
     if (!gh::readBleAdvertisement(device->getPayload(), device->getPayloadLength(), observation)) return;
     const auto address = device->getAddress();
     const auto* native = address.getNative();
+#endif
     // GAP stores this address least-significant byte first; the saved address uses display order.
     for (size_t i = 0; i < sizeof(observation.address); ++i) {
       observation.address[i] = native[sizeof(observation.address) - 1 - i];
@@ -207,14 +217,30 @@ bool gh::readBleAdvertisement(const uint8_t* data, size_t size, BleThermometer& 
 
 void gh::startBleScan() {
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
+#ifdef GREENHOUSE_UNIT_C6L
+  if (!NimBLEDevice::init("")) {
+    scanState = BleScanState::Failed;
+    Serial.println("Bluetooth initialization failed");
+    return;
+  }
+#else
   NimBLEDevice::init("");
+#endif
   auto* scan = NimBLEDevice::getScan();
+#ifdef GREENHOUSE_UNIT_C6L
+  scan->setScanCallbacks(&relayBleCallbacks, true);
+#else
   scan->setAdvertisedDeviceCallbacks(&relayBleCallbacks, true);
+#endif
   scan->setActiveScan(false);
   scan->setInterval(100);
   scan->setWindow(50);
   scan->setMaxResults(0);
+#ifdef GREENHOUSE_UNIT_C6L
+  scanState = scan->start(0) ? BleScanState::Scanning : BleScanState::Failed;
+#else
   scanState = scan->start(0, nullptr, false) ? BleScanState::Scanning : BleScanState::Failed;
+#endif
 #else
 #ifndef GREENHOUSE_LORA_RELAY
   if (!bleInitStep("Wi-Fi modem sleep", esp_wifi_set_ps(WIFI_PS_MIN_MODEM))) {

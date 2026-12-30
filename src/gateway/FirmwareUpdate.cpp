@@ -14,6 +14,10 @@ extern "C" {
 #include <esp_system.h>
 
 #include "WebLogin.h"
+#if defined(GREENHOUSE_FIRMWARE_PULL) && defined(GREENHOUSE_LORA_GATEWAY) && defined(GREENHOUSE_TTGO_LORA)
+#include "TtgoLoraDisplay.h"
+#define GREENHOUSE_HOUSE_OTA_DISPLAY
+#endif
 
 // Defer Arduino's early confirmation until gateway setup finishes.
 extern "C" bool verifyRollbackLater() {
@@ -33,6 +37,19 @@ const esp_partition_t* updatePartition = nullptr;
 esp_ota_handle_t uploadHandle = 0;
 size_t bytesWritten = 0;
 bool uploadComplete = false;
+#ifdef GREENHOUSE_UNIT_C6L
+std::atomic<uint32_t> uploadProgress{0};
+#endif
+
+#if defined(GREENHOUSE_UNIT_C6L) || defined(GREENHOUSE_HOUSE_OTA_DISPLAY)
+void setUploadProgress(gh::FirmwareDownloadPhase phase, uint8_t percent = 0) {
+#ifdef GREENHOUSE_UNIT_C6L
+  uploadProgress.store((static_cast<uint32_t>(phase) << 8) | percent);
+#else
+  gh::showTtgoLoraGatewayUpdate({phase, percent});
+#endif
+}
+#endif
 #ifdef GREENHOUSE_FIRMWARE_PULL
 std::atomic<bool> firmwareWriterBusy{false};
 bool localWriter = false;
@@ -71,6 +88,9 @@ void resetUpload() {
   updatePartition = nullptr;
   bytesWritten = 0;
   uploadComplete = false;
+#ifdef GREENHOUSE_UNIT_C6L
+  setUploadProgress(gh::FirmwareDownloadPhase::Idle);
+#endif
 #ifdef GREENHOUSE_FIRMWARE_PULL
   if (localWriter) {
     localWriter = false;
@@ -103,7 +123,11 @@ void receiveUpload(WebServer& web) {
       if (!updatePartition ||
           esp_ota_begin(updatePartition, OTA_WITH_SEQUENTIAL_WRITES, &uploadHandle) != ESP_OK) {
         resetUpload();
+        return;
       }
+#if defined(GREENHOUSE_UNIT_C6L) || defined(GREENHOUSE_HOUSE_OTA_DISPLAY)
+      setUploadProgress(gh::FirmwareDownloadPhase::Downloading, gh::UnknownFirmwareUpdatePercent);
+#endif
       break;
     case UPLOAD_FILE_WRITE:
       if (uploadHandle) {
@@ -113,6 +137,13 @@ void receiveUpload(WebServer& web) {
           return;
         }
         bytesWritten += upload.currentSize;
+#if defined(GREENHOUSE_UNIT_C6L) || defined(GREENHOUSE_HOUSE_OTA_DISPLAY)
+        const int contentLength = web.clientContentLength();
+        // Content-Length includes the multipart envelope. Reserve 100% for validation.
+        const uint8_t percent = contentLength > 0 ? min<size_t>(99, bytesWritten * 100 / contentLength)
+                                                  : gh::UnknownFirmwareUpdatePercent;
+        setUploadProgress(gh::FirmwareDownloadPhase::Downloading, percent);
+#endif
       }
       break;
     case UPLOAD_FILE_END:
@@ -137,6 +168,9 @@ void applyUpload(WebServer& web) {
     return;
   }
 
+#if defined(GREENHOUSE_UNIT_C6L) || defined(GREENHOUSE_HOUSE_OTA_DISPLAY)
+  setUploadProgress(gh::FirmwareDownloadPhase::Verifying, 100);
+#endif
   const esp_err_t result = esp_ota_end(uploadHandle);
   uploadHandle = 0;
   if (result != ESP_OK || esp_ota_set_boot_partition(updatePartition) != ESP_OK) {
@@ -144,6 +178,9 @@ void applyUpload(WebServer& web) {
     return;
   }
 
+#if defined(GREENHOUSE_UNIT_C6L) || defined(GREENHOUSE_HOUSE_OTA_DISPLAY)
+  setUploadProgress(gh::FirmwareDownloadPhase::Restarting, 100);
+#endif
   web.send(200, "text/plain", "Firmware installed. The gateway is restarting.");
   delay(500);
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
@@ -153,6 +190,14 @@ void applyUpload(WebServer& web) {
 }
 
 }  // namespace
+
+#ifdef GREENHOUSE_UNIT_C6L
+gh::FirmwareDownloadProgress gh::firmwareUpdateProgress() {
+  const uint32_t upload = uploadProgress.load();
+  if (upload) return {static_cast<FirmwareDownloadPhase>(upload >> 8), static_cast<uint8_t>(upload & 0xff)};
+  return firmwareDownloadProgress();
+}
+#endif
 
 void gh::registerFirmwareUpdate(WebServer& web, Preferences& settings, bool settingsReady) {
   if (settingsReady) {
@@ -167,6 +212,15 @@ void gh::registerFirmwareUpdate(WebServer& web, Preferences& settings, bool sett
       web.send(403, "text/plain", "Firmware updates are available on home Wi-Fi.");
       return;
     }
+#ifdef GREENHOUSE_FIRMWARE_PULL
+    if (updatePassword.isEmpty()) {
+      // The first successful online update sets the shared local upload password.
+      web.sendHeader("Cache-Control", "no-store");
+      web.sendHeader("Location", "/firmware/online");
+      web.send(303);
+      return;
+    }
+#endif
     if (!authorizeWeb(web, Realm, updatePassword.c_str())) {
       return;
     }
@@ -182,27 +236,42 @@ void gh::registerFirmwareUpdate(WebServer& web, Preferences& settings, bool sett
   <button>Install firmware</button>
 </form>
 <p id="status" role="status"></p>
+<progress id="progress" max="100" aria-label="Firmware upload" hidden></progress>
 <p><a href="/settings">Back to settings</a></p>
 <script>
 const form = document.getElementById('update');
 const statusLine = document.getElementById('status');
-form.addEventListener('submit', async (event) => {
+const progress = document.getElementById('progress');
+form.addEventListener('submit', (event) => {
   event.preventDefault();
   const button = form.querySelector('button');
   button.disabled = true;
   statusLine.textContent = 'Uploading firmware. Keep the gateway powered.';
-  try {
-    const response = await fetch('/firmware', {
-      method: 'POST',
-      headers: {'X-Greenhouse-Firmware': '1'},
-      body: new FormData(form)
-    });
-    statusLine.textContent = await response.text();
-    button.disabled = response.ok;
-  } catch {
+  progress.hidden = false;
+  progress.removeAttribute('value');
+  const request = new XMLHttpRequest();
+  request.open('POST', '/firmware');
+  request.setRequestHeader('X-Greenhouse-Firmware', '1');
+  request.upload.onprogress = ({lengthComputable, loaded, total}) => {
+    if (lengthComputable && total) progress.value = 100 * loaded / total;
+  };
+  request.upload.onload = () => {
+    progress.removeAttribute('value');
+    statusLine.textContent = 'Upload sent. Waiting for the gateway to verify it.';
+  };
+  request.onload = () => {
+    const installed = request.status >= 200 && request.status < 300;
+    statusLine.textContent = request.responseText;
+    progress.hidden = !installed;
+    if (installed) progress.value = 100;
+    button.disabled = installed;
+  };
+  request.onerror = () => {
     statusLine.textContent = 'Connection lost. Check the gateway before retrying.';
+    progress.hidden = true;
     button.disabled = false;
-  }
+  };
+  request.send(new FormData(form));
 });
 </script>
 )HTML"));

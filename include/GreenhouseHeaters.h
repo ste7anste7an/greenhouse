@@ -6,6 +6,8 @@ class WebServer;
 
 namespace gh {
 
+class HtmlResponse;
+
 constexpr unsigned HeaterActionCount = 4;
 constexpr unsigned HeaterTriggerCount = 2;
 constexpr unsigned HeaterBurstCount = 3;
@@ -54,5 +56,6 @@ void sendHeaterJobAccepted(WebServer& web, uint32_t id);
 void sendHeaterJobs(WebServer& web, const HeaterJob* jobs, unsigned count);
 void showHeaterForms(WebServer& web, const String& csrf, const HeaterConfig& config,
                      uint32_t peerSession = 0, uint16_t peerRevision = 0, bool showInterval = true);
+void showHeaterForms(HtmlResponse& page, const String& csrf, const HeaterConfig& config);
 
 }  // namespace gh

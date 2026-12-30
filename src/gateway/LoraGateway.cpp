@@ -56,7 +56,7 @@ void LoraGateway::receiveMode() {
 }
 
 bool LoraGateway::receivePacket() {
-  uint8_t bytes[Rak811::MaxPayload];
+  uint8_t bytes[Radio::MaxPayload];
   int rssi, snr;
   const size_t size = radio_.take(bytes, sizeof(bytes), rssi, snr);
   if (size == sizeof(HeaterPacket)) {
@@ -238,18 +238,22 @@ bool LoraGateway::poll() {
   const auto result = radio_.result();
   switch (state_) {
     case State::Configure:
-      if (result == Rak811::Result::Ok) receiveMode();
-      if (result == Rak811::Result::Failed && now - stateAt_ >= 2000) configure();
+      if (result == Radio::Result::Ok) receiveMode();
+      if (result == Radio::Result::Failed && now - stateAt_ >= 2000) configure();
       break;
     case State::SetReceiver:
-      if (result == Rak811::Result::Ok) {
+      if (result == Radio::Result::Ok) {
         state_ = State::Listen;
         stateAt_ = now;
-      } else if (result == Rak811::Result::Failed) {
+      } else if (result == Radio::Result::Failed) {
         configure();
       }
       break;
     case State::Listen:
+      if (result == Radio::Result::Failed) {
+        configure();
+        break;
+      }
       if (receivePacket()) return true;
       if (state_ == State::Listen && now - stateAt_ >= LoraLinkTimeoutMs && !online()) configure();
       break;
@@ -263,10 +267,10 @@ bool LoraGateway::poll() {
       }
       break;
     case State::SetSender:
-      if (result == Rak811::Result::Failed || now - lastPacketAt_ >= 1500) {
+      if (result == Radio::Result::Failed || now - lastPacketAt_ >= 1500) {
         ++replyErrors_;
         receiveMode();
-      } else if (result == Rak811::Result::Ok) {
+      } else if (result == Radio::Result::Ok) {
         if (heaterReply_) {
           sendHeaterReply();
           break;
@@ -278,11 +282,11 @@ bool LoraGateway::poll() {
       }
       break;
     case State::Reply:
-      if (result == Rak811::Result::Ok) {
+      if (result == Radio::Result::Ok) {
         ++repliesSent_;
         state_ = State::Turnaround;
         stateAt_ = now;
-      } else if (result == Rak811::Result::Failed) {
+      } else if (result == Radio::Result::Failed) {
         ++replyErrors_;
         receiveMode();
       }
@@ -388,7 +392,7 @@ void LoraGateway::sendStatus(WebServer& web) const {
             "padding:1rem 1.25rem;margin:1rem 0;border-radius:12px}dl{display:grid;"
             "grid-template-columns:1fr auto;gap:.55rem 1rem}dd{margin:0;text-align:right;"
             "font-variant-numeric:tabular-nums}h2{font-size:1.15rem}</style></head>"
-            "<body><nav><a href='/history'>Greenhouse</a> · <a href='/heaters'>Heaters</a> · <a href='/settings'>Settings</a></nav>"
+            "<body><nav><a href='/history'>Dashboard</a> · <a href='/heaters'>Heaters</a> · <a href='/settings'>Settings</a></nav>"
             "<h1>LoRa link</h1><p role='status'>");
   page += heard() ? (online() ? F("Link online") : F("Link offline. Showing last report.")) :
                     F("Waiting for the first relay packet");

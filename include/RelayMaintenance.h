@@ -24,6 +24,12 @@ struct RelayMaintenanceWifi {
   bool connected = false;
   bool setup = false;
   char ip[16]{};
+#ifdef GREENHOUSE_T190_RELAY
+  char ssid[33]{};
+  int32_t rssi = 0;
+  int32_t channel = 0;
+  unsigned disconnectReason = 0;
+#endif
 };
 
 void reserveRelayTlsMemory();
@@ -32,6 +38,9 @@ void requestRelayOtaPassword();
 void serviceRelayMaintenance();
 void updateRelayMaintenance(const RelayMaintenanceStatus& status);
 RelayMaintenanceWifi relayMaintenanceWifi();
+#ifdef GREENHOUSE_T190_RELAY
+bool relayWifiDiagnosticsVisible();
+#endif
 const char* relaySetupNetworkName();
 void prepareRelayMaintenanceRestart();
 

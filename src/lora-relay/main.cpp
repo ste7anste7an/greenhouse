@@ -4,25 +4,38 @@
 #include "BleThermometers.h"
 #include "GreenhouseLora.h"
 #include "RelayMaintenance.h"
+#if defined(GREENHOUSE_T190_RELAY) || defined(GREENHOUSE_UNIT_C6L)
+#include "Sx1262Radio.h"
+#endif
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
 #include "HeaterLora.h"
 #include "RelayHeaters.h"
 #endif
-#ifdef GREENHOUSE_TTGO_LORA
+#ifdef GREENHOUSE_UNIT_C6L
+#include "UnitC6lRelayDisplay.h"
+#elif defined(GREENHOUSE_TTGO_LORA)
 #include "TtgoLoraDisplay.h"
 #endif
 
-#ifdef GREENHOUSE_RELAY_MAINTENANCE
+#ifdef GREENHOUSE_UNIT_C6L
+SET_LOOP_TASK_STACK_SIZE(8192)
+#elif defined(GREENHOUSE_RELAY_MAINTENANCE)
 SET_LOOP_TASK_STACK_SIZE(6144)
 #endif
 
 namespace {
 
-enum class State { CheckUart, Configure, Idle, SetSender, Send, Turnaround, SetReceiver, Listen };
-gh::Rak811 radio(Serial2);
+enum class State { CheckRadio, Configure, Idle, SetSender, Send, Turnaround, SetReceiver, Listen };
+#if defined(GREENHOUSE_T190_RELAY) || defined(GREENHOUSE_UNIT_C6L)
+using RelayRadio = gh::Sx1262Radio;
+RelayRadio radio;
+#else
+using RelayRadio = gh::Rak811;
+RelayRadio radio(Serial2);
+#endif
 Preferences settings;
-State state = State::CheckUart;
-bool uartCheckRequested = false;
+State state = State::CheckRadio;
+bool radioCheckRequested = false;
 #ifdef GREENHOUSE_LORA_LOOPBACK_TEST
 bool loopbackRequested = false;
 #endif
@@ -30,7 +43,7 @@ gh::LoraReport report{};
 uint8_t sensorAddress[6]{};
 bool sensorSelected = false;
 uint32_t nextReportAt = 0;
-#ifdef GREENHOUSE_TTGO_LORA
+#if defined(GREENHOUSE_TTGO_LORA) || defined(GREENHOUSE_UNIT_C6L)
 uint32_t nextProbeAt = 0;
 #endif
 bool sendingProbe = false;
@@ -42,7 +55,7 @@ uint32_t nextHeaterProbeAt;
 uint32_t probeSequence = 0;
 uint32_t completedProbes = 0;
 uint32_t probeReplies = 0;
-#ifdef GREENHOUSE_TTGO_LORA
+#if defined(GREENHOUSE_TTGO_LORA) || defined(GREENHOUSE_UNIT_C6L)
 gh::LoraDisplayLink displayLink = gh::LoraDisplayLink::Waiting;
 #endif
 uint32_t stateAt = 0;
@@ -84,8 +97,8 @@ void usbCommand(const char* line) {
     return;
   }
 #endif
-  if (strcasecmp(line, "LORA AT") == 0) {
-    uartCheckRequested = true;
+  if (strcasecmp(line, "LORA AT") == 0 || strcasecmp(line, "LORA CHECK") == 0) {
+    radioCheckRequested = true;
     return;
   }
   if (strcasecmp(line, "BLE LIST") == 0) {
@@ -111,7 +124,13 @@ void usbCommand(const char* line) {
     }
     return;
   }
-  Serial.println("Commands: BLE LIST, BLE SELECT AA:BB:CC:DD:EE:FF, LORA AT");
+  Serial.println("Commands: BLE LIST, BLE SELECT AA:BB:CC:DD:EE:FF, LORA CHECK");
+#ifdef GREENHOUSE_UNIT_C6L
+  Serial.println("Tap the user button to cycle through the overview, Wi-Fi IP, LoRa and BLE screens.");
+  Serial.println("Hold the user button for five seconds to toggle maintenance Wi-Fi.");
+#elif defined(GREENHOUSE_T190_RELAY)
+  Serial.println("Tap the Wi-Fi button for diagnostics; hold five seconds to toggle maintenance.");
+#endif
 #ifdef GREENHOUSE_LORA_LOOPBACK_TEST
   Serial.println("Test command: LORA LOOPBACK");
 #endif
@@ -190,12 +209,12 @@ void prepareReport(uint32_t now) {
 void startExchange(uint32_t now) {
   if (static_cast<int32_t>(now - nextReportAt) >= 0) {
     nextReportAt = now + gh::LoraReportIntervalMs;
-#ifdef GREENHOUSE_TTGO_LORA
+#if defined(GREENHOUSE_TTGO_LORA) || defined(GREENHOUSE_UNIT_C6L)
     nextProbeAt = now + gh::LoraProbeIntervalMs;
 #endif
     sendingProbe = false;
     prepareReport(now);
-#ifdef GREENHOUSE_TTGO_LORA
+#if defined(GREENHOUSE_TTGO_LORA) || defined(GREENHOUSE_UNIT_C6L)
   } else if (nextProbeAt && static_cast<int32_t>(now - nextProbeAt) >= 0) {
     nextProbeAt = now + gh::LoraProbeIntervalMs;
     // Leave room for the telemetry exchange if timing slipped.
@@ -237,7 +256,7 @@ void countProbe() {
   if (sendingProbe) ++completedProbes;
 }
 
-#ifdef GREENHOUSE_TTGO_LORA
+#if defined(GREENHOUSE_TTGO_LORA) || defined(GREENHOUSE_UNIT_C6L)
 void serviceDisplay() {
   static uint32_t displayedAt;
   const uint32_t now = millis();
@@ -259,13 +278,18 @@ void serviceDisplay() {
                               static_cast<int16_t>(lastDownlinkRssi), static_cast<int8_t>(lastDownlinkSnr),
                               displayLink == gh::LoraDisplayLink::Connected});
 #endif
+#ifdef GREENHOUSE_UNIT_C6L
+  gh::showUnitC6lRelay(sample, displayLink, heaterOnMask, report.node, acknowledgements || probeReplies,
+                       lastDownlinkRssi, lastDownlinkSnr);
+#else
   gh::showTtgoLoraRelay(sample.temperature, sample.humidity, lastDownlinkRssi, lastDownlinkSnr,
                         completedProbes, probeReplies, displayLink, heaterOnMask);
+#endif
 }
 #endif
 
 void noteLinkFailure() {
-#ifdef GREENHOUSE_TTGO_LORA
+#if defined(GREENHOUSE_TTGO_LORA) || defined(GREENHOUSE_UNIT_C6L)
   displayLink = gh::LoraDisplayLink::Failed;
 #endif
 }
@@ -275,12 +299,16 @@ void retryRadio() {
   state = State::Configure;
 }
 
-void checkUart() {
+void checkRadio() {
+  radioCheckRequested = false;
+  stateAt = millis();
+#if defined(GREENHOUSE_T190_RELAY) || defined(GREENHOUSE_UNIT_C6L)
+  retryRadio();
+#else
   Serial.println("WisNode UART > at+version");
   radio.queryVersion();
-  uartCheckRequested = false;
-  stateAt = millis();
-  state = State::CheckUart;
+  state = State::CheckRadio;
+#endif
 }
 
 #ifdef GREENHOUSE_LORA_LOOPBACK_TEST
@@ -313,23 +341,23 @@ void serviceRadio() {
   radio.poll();
   const uint32_t now = millis();
   const auto result = radio.result();
-  const bool uartIdle = state == State::Idle ||
-      ((state == State::CheckUart || state == State::Configure) && result != gh::Rak811::Result::Pending);
+  const bool radioIdle = state == State::Idle ||
+      ((state == State::CheckRadio || state == State::Configure) && result != RelayRadio::Result::Pending);
 #ifdef GREENHOUSE_LORA_LOOPBACK_TEST
-  if (loopbackRequested && uartIdle) {
+  if (loopbackRequested && radioIdle) {
     runLoopback();
     return;
   }
 #endif
-  if (uartCheckRequested && uartIdle) {
-    checkUart();
+  if (radioCheckRequested && radioIdle) {
+    checkRadio();
     return;
   }
   switch (state) {
-    case State::CheckUart:
-      if (result == gh::Rak811::Result::Ok) {
+    case State::CheckRadio:
+      if (result == RelayRadio::Result::Ok) {
         retryRadio();
-      } else if (result == gh::Rak811::Result::Failed) {
+      } else if (result == RelayRadio::Result::Failed) {
         noteLinkFailure();
         Serial.println("WisNode did not answer at+version");
         state = State::Configure;
@@ -337,9 +365,9 @@ void serviceRadio() {
       }
       break;
     case State::Configure:
-      if (result == gh::Rak811::Result::Ok) {
+      if (result == RelayRadio::Result::Ok) {
         state = State::Idle;
-      } else if (result == gh::Rak811::Result::Failed && now - stateAt >= 2000) {
+      } else if (result == RelayRadio::Result::Failed && now - stateAt >= 2000) {
         noteLinkFailure();
         stateAt = now;
         retryRadio();
@@ -350,16 +378,16 @@ void serviceRadio() {
       break;
     case State::SetSender:
     case State::Send:
-      if (result == gh::Rak811::Result::Failed) {
+      if (result == RelayRadio::Result::Failed) {
         countProbe();
         if (!sendingProbe) ++transmitErrors;
         noteLinkFailure();
         stateAt = now;
         retryRadio();
-      } else if (result == gh::Rak811::Result::Ok && state == State::SetSender) {
+      } else if (result == RelayRadio::Result::Ok && state == State::SetSender) {
         sendPacket();
         state = State::Send;
-      } else if (result == gh::Rak811::Result::Ok) {
+      } else if (result == RelayRadio::Result::Ok) {
         Serial.printf("LoRa %s %lu sent\n", sendingProbe ? "probe" : "report",
                       static_cast<unsigned long>(sendingProbe ? probeSequence : report.sequence));
         stateAt = now;
@@ -373,9 +401,9 @@ void serviceRadio() {
       }
       break;
     case State::SetReceiver:
-      if (result == gh::Rak811::Result::Ok) {
+      if (result == RelayRadio::Result::Ok) {
         state = State::Listen;
-      } else if (result == gh::Rak811::Result::Failed) {
+      } else if (result == RelayRadio::Result::Failed) {
         countProbe();
         noteLinkFailure();
         stateAt = now;
@@ -383,7 +411,7 @@ void serviceRadio() {
       }
       break;
     case State::Listen: {
-      uint8_t bytes[gh::Rak811::MaxPayload];
+      uint8_t bytes[RelayRadio::MaxPayload];
       int rssi, snr;
       const size_t size = radio.take(bytes, sizeof(bytes), rssi, snr);
       const uint32_t sequence = sendingProbe ? probeSequence : report.sequence;
@@ -409,7 +437,7 @@ void serviceRadio() {
         countProbe();
         if (sendingProbe) ++probeReplies;
         else ++acknowledgements;
-#ifdef GREENHOUSE_TTGO_LORA
+#if defined(GREENHOUSE_TTGO_LORA) || defined(GREENHOUSE_UNIT_C6L)
         displayLink = gh::LoraDisplayLink::Connected;
 #endif
         lastDownlinkRssi = rssi;
@@ -444,10 +472,12 @@ void serviceRadio() {
 
 void setup() {
   Serial.begin(115200);
-#ifdef GREENHOUSE_RELAY_MAINTENANCE
+#if defined(GREENHOUSE_RELAY_MAINTENANCE) && !defined(GREENHOUSE_UNIT_C6L)
   gh::reserveRelayTlsMemory();
 #endif
-#ifdef GREENHOUSE_TTGO_LORA
+#ifdef GREENHOUSE_UNIT_C6L
+  gh::beginUnitC6lRelayDisplay();
+#elif defined(GREENHOUSE_TTGO_LORA)
   gh::beginTtgoLoraDisplay();
 #endif
   settings.begin("lora-relay", false);
@@ -464,7 +494,7 @@ void setup() {
     report.session = esp_random();
   } while (!report.session);
   radio.begin();
-  checkUart();
+  checkRadio();
   nextReportAt = 15000;
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
   gh::beginRelayHeaters();
@@ -484,7 +514,7 @@ void loop() {
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
   gh::serviceRelayHeaters();
 #endif
-#ifdef GREENHOUSE_TTGO_LORA
+#if defined(GREENHOUSE_TTGO_LORA) || defined(GREENHOUSE_UNIT_C6L)
   serviceDisplay();
 #endif
   delay(2);

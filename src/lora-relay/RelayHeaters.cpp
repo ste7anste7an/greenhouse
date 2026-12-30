@@ -5,6 +5,11 @@
 #include "GreenhouseHeaters.h"
 #include "HeaterLora.h"
 #include "KakuTransmitter.h"
+#if defined(GREENHOUSE_UNIT_C6L)
+#include "UnitC6lBoard.h"
+#elif defined(GREENHOUSE_T190_RELAY)
+#include "T190Board.h"
+#endif
 
 #include <Preferences.h>
 #include <WebServer.h>
@@ -255,8 +260,16 @@ void gh::beginRelayHeaters() {
   }
   latestSample.temperature = InvalidTemperature;
   latestSample.humidity = InvalidHumidity;
-  transmitterReady = transmitter.begin(GPIO_NUM_27, RMT_CHANNEL_0);
-  Serial.printf("KaKu heater transmitter GPIO27: %s\r\n", transmitterReady ? "ready" : "unavailable");
+#if defined(GREENHOUSE_UNIT_C6L)
+  constexpr auto HeaterTx = gh::unitC6l::HeaterTx;
+#elif defined(GREENHOUSE_T190_RELAY)
+  constexpr auto HeaterTx = gh::t190::HeaterTx;
+#else
+  constexpr auto HeaterTx = GPIO_NUM_27;
+#endif
+  transmitterReady = transmitter.begin(HeaterTx);
+  Serial.printf("KaKu heater transmitter GPIO%d: %s\r\n", static_cast<int>(HeaterTx),
+                transmitterReady ? "ready" : "unavailable");
 }
 
 void gh::resetRelayHeaterTemperature() {
@@ -461,9 +474,9 @@ void gh::registerRelayHeaters(WebServer& web, const String& csrf, bool (*viaSetu
   });
 }
 
-void gh::showRelayHeaterSections(WebServer& web, const String& csrf) {
+void gh::showRelayHeaterSections(HtmlResponse& page, const String& csrf) {
   uint32_t currentRevision;
-  showHeaterForms(web, csrf, readConfig(currentRevision));
+  showHeaterForms(page, csrf, readConfig(currentRevision));
 }
 
 #endif

@@ -7,6 +7,7 @@ services:
       TUNNEL_PORT: "443"
       TUNNEL_RELAY_TOKEN: ${TUNNEL_RELAY_TOKEN:-}
       TUNNEL_DEVICE_TOKEN: ${TUNNEL_DEVICE_TOKEN:?Set TUNNEL_DEVICE_TOKEN in .env}
+      TUNNEL_GATEWAY_TARGET: ${TUNNEL_GATEWAY_TARGET:-ttgo-lora-gateway-ota}
     read_only: true
     volumes:
       - type: bind

@@ -1,4 +1,4 @@
-#if defined(GREENHOUSE_TTGO_LORA) && (defined(GREENHOUSE_LORA_GATEWAY) || defined(GREENHOUSE_RELAY_MAINTENANCE))
+#if defined(GREENHOUSE_RELAY_MAINTENANCE) || (defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY))
 
 #include "WifiSelector.h"
 

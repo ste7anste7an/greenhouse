@@ -4,6 +4,9 @@
 
 #include "GreenhouseLora.h"
 #include "HeaterLora.h"
+#ifdef GREENHOUSE_T190
+#include "Sx1262Radio.h"
+#endif
 #include <WebServer.h>
 
 class History;
@@ -41,7 +44,13 @@ class LoraGateway {
   void queueHeaterJob(WebServer& web, uint8_t action, const HeaterConfig* settings = nullptr);
   void finishHeaterJob(HeaterProgress progress);
 
-  Rak811 radio_{Serial2};
+#ifdef GREENHOUSE_T190
+  using Radio = Sx1262Radio;
+  Radio radio_;
+#else
+  using Radio = Rak811;
+  Radio radio_{Serial2};
+#endif
   State state_ = State::Configure;
   LoraReport last_{};
   LoraAck lastPacket_{};

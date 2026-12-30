@@ -16,11 +16,15 @@ bool firmwareUpdatePasswordMatches(const String& password);
 bool stageFirmwareUpdatePassword(uint32_t address, const char* password);
 void discardStagedFirmwareUpdatePassword();
 enum class FirmwareDownloadPhase : uint8_t { Idle, Queued, Catalog, Downloading, Verifying, Restarting, Failed };
+constexpr uint8_t UnknownFirmwareUpdatePercent = UINT8_MAX;
 struct FirmwareDownloadProgress {
   FirmwareDownloadPhase phase;
   uint8_t percent;
 };
 FirmwareDownloadProgress firmwareDownloadProgress();
+#ifdef GREENHOUSE_UNIT_C6L
+FirmwareDownloadProgress firmwareUpdateProgress();
+#endif
 void registerFirmwareDownload(WebServer& web, const String& csrf);
 #endif
 }

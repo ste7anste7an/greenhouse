@@ -2,13 +2,23 @@
 
 #include "RelayMaintenance.h"
 #include "BleThermometers.h"
+#if __has_include("Esp32RelayWifi.local.h")
 #include "Esp32RelayWifi.local.h"
+#else
+static constexpr char Esp32WifiSsid[] = "";
+static constexpr char Esp32WifiPassword[] = "";
+#endif
 #include "FirmwareUpdate.h"
 #include "GreenhouseWeb.h"
 #include "RelayHeaters.h"
 #include "RemoteTunnel.h"
 #include "SetupWifi.h"
 #include "WifiSelector.h"
+#if defined(GREENHOUSE_UNIT_C6L)
+#include "UnitC6lRelayDisplay.h"
+#elif defined(GREENHOUSE_T190_RELAY)
+#include "T190Board.h"
+#endif
 
 #include <DNSServer.h>
 
@@ -19,7 +29,15 @@
 
 namespace {
 
+#ifdef GREENHOUSE_T190_RELAY
+constexpr uint8_t MaintenanceButton = gh::t190::WifiButton;
+constexpr uint32_t WifiDiagnosticsMs = 12000;
+uint32_t wifiDiagnosticsStartedAt;
+bool wifiDiagnosticsShown;
+std::atomic<unsigned> wifiDisconnectReason{0};
+#elif !defined(GREENHOUSE_UNIT_C6L)
 constexpr uint8_t MaintenanceButton = LEFT_BUTTON;  // S1 / GPIO0
+#endif
 constexpr uint32_t HoldMs = 5000;
 constexpr uint32_t WifiRetryMs = 60000;
 constexpr char WifiConfigKey[] = "wifiConfig";
@@ -74,13 +92,11 @@ void sendStatus() {
 }
 
 void showDashboard() {
-  web.sendHeader("Cache-Control", "no-store");
-  web.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  web.send(200, "text/html; charset=utf-8", "");
-  web.sendContent_P(gh::PageStart);
-  web.sendContent_P(PSTR("Greenhouse relay"));
-  web.sendContent_P(gh::PageStyleAndBody);
-  web.sendContent_P(PSTR(R"HTML(
+  gh::HtmlResponse page(web, 14000);
+  page.sendContent_P(gh::PageStart);
+  page.sendContent_P(PSTR("Greenhouse relay"));
+  page.sendContent_P(gh::PageStyleAndBody);
+  page.sendContent_P(PSTR(R"HTML(
 <header><nav><strong>Greenhouse relay</strong><a href="settings">Settings</a>
 <a href="firmware/online">Online update</a></nav></header>
 <main>
@@ -101,14 +117,14 @@ void showDashboard() {
     </tbody></table>
   </section>
 )HTML"));
-  gh::showRelayHeaterSections(web, csrf);
-  web.sendContent_P(PSTR(R"HTML(
+  gh::showRelayHeaterSections(page, csrf);
+  page.sendContent_P(PSTR(R"HTML(
   <section>
     <h2>Maintenance Wi-Fi</h2>
     <form action="wifi/off" method="post">
       <input type="hidden" name="csrf" value=")HTML"));
-  web.sendContent(csrf);
-  web.sendContent_P(PSTR(R"HTML(">
+  page.sendContent(csrf);
+  page.sendContent_P(PSTR(R"HTML(">
       <label for="ota-password">OTA password</label>
       <input id="ota-password" type="password" name="ota" required>
       <button>Turn Wi-Fi off</button>
@@ -135,7 +151,7 @@ async function refresh() {
 }
 refresh();
 </script></body></html>)HTML"));
-  web.sendContent("");
+  page.finish();
 }
 
 bool viaSetupWifi() {
@@ -216,7 +232,11 @@ void turnWifiOff() {
     web.send(403, "text/plain", "Check the relay OTA password and reopen the dashboard.");
     return;
   }
+#if defined(GREENHOUSE_T190_RELAY) || defined(GREENHOUSE_UNIT_C6L)
+  web.send(200, "text/plain", "Wi-Fi is turning off. Hold the user button for five seconds to turn it on again.");
+#else
   web.send(200, "text/plain", "Wi-Fi is turning off. Hold S1 for five seconds to turn it on again.");
+#endif
   webStopAt = millis() + 1200;
   webStopPending = true;
 }
@@ -333,9 +353,14 @@ void gh::beginRelayMaintenance() {
   snprintf(setupName, sizeof(setupName), "Greenhouse-Relay-%02X%02X%02X",
            static_cast<unsigned>(mac >> 24) & 0xff, static_cast<unsigned>(mac >> 32) & 0xff,
            static_cast<unsigned>(mac >> 40) & 0xff);
+#ifndef GREENHOUSE_UNIT_C6L
   pinMode(MaintenanceButton, INPUT_PULLUP);
+#endif
   WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
     if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED && wifiRequested.load()) {
+#ifdef GREENHOUSE_T190_RELAY
+      wifiDisconnectReason = info.wifi_sta_disconnected.reason;
+#endif
       Serial.printf("Relay Wi-Fi disconnected, reason %u.\r\n",
                     static_cast<unsigned>(info.wifi_sta_disconnected.reason));
     }
@@ -377,7 +402,26 @@ void gh::serviceRelayMaintenance() {
   static bool toggled = false;
   static uint32_t pressedAt = 0;
   const uint32_t now = millis();
-  if (digitalRead(MaintenanceButton) == HIGH) {
+#ifdef GREENHOUSE_UNIT_C6L
+  const bool buttonDown = unitC6lButtonPressed();
+#else
+  const bool buttonDown = digitalRead(MaintenanceButton) == LOW;
+#endif
+  if (!buttonDown) {
+#if defined(GREENHOUSE_UNIT_C6L)
+    if (pressed && !toggled && now - pressedAt >= 35) cycleUnitC6lScreen();
+#elif defined(GREENHOUSE_T190_RELAY)
+    if (pressed && !toggled && now - pressedAt >= 35) {
+      wifiDiagnosticsStartedAt = now;
+      wifiDiagnosticsShown = true;
+      const auto wifi = relayMaintenanceWifi();
+      Serial.printf("Wi-Fi %s; SSID %s; IP %s; RSSI %ld dBm; channel %ld; disconnect reason %u; tunnel %s.\r\n",
+                    wifi.connected ? "connected" : wifi.setup ? "setup AP" : wifi.enabled ? "connecting" : "off",
+                    wifi.ssid[0] ? wifi.ssid : "-", wifi.ip[0] ? wifi.ip : "-",
+                    static_cast<long>(wifi.rssi), static_cast<long>(wifi.channel), wifi.disconnectReason,
+                    remoteTunnelConnected() ? "connected" : "offline");
+    }
+#endif
     pressed = false;
     toggled = false;
   } else if (!pressed) {
@@ -385,6 +429,11 @@ void gh::serviceRelayMaintenance() {
     pressedAt = now;
   } else if (!toggled && now - pressedAt >= HoldMs) {
     wifiRequested = !wifiRequested.load();
+#if defined(GREENHOUSE_UNIT_C6L)
+    showUnitC6lMain();
+#elif defined(GREENHOUSE_T190_RELAY)
+    wifiDiagnosticsShown = false;
+#endif
     toggled = true;
   }
 }
@@ -402,8 +451,24 @@ gh::RelayMaintenanceWifi gh::relayMaintenanceWifi() {
   state.setup = state.enabled && setupRunning.load();
   if (state.connected) strlcpy(state.ip, WiFi.localIP().toString().c_str(), sizeof(state.ip));
   else if (state.setup) strlcpy(state.ip, WiFi.softAPIP().toString().c_str(), sizeof(state.ip));
+#ifdef GREENHOUSE_T190_RELAY
+  if (state.connected) {
+    strlcpy(state.ssid, WiFi.SSID().c_str(), sizeof(state.ssid));
+    state.rssi = WiFi.RSSI();
+    state.channel = WiFi.channel();
+  } else if (state.setup) {
+    strlcpy(state.ssid, setupName, sizeof(state.ssid));
+  }
+  state.disconnectReason = wifiDisconnectReason.load();
+#endif
   return state;
 }
+
+#ifdef GREENHOUSE_T190_RELAY
+bool gh::relayWifiDiagnosticsVisible() {
+  return wifiDiagnosticsShown && millis() - wifiDiagnosticsStartedAt < WifiDiagnosticsMs;
+}
+#endif
 
 const char* gh::relaySetupNetworkName() { return setupName; }
 

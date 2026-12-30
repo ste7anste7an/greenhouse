@@ -1,6 +1,7 @@
 #if defined(GREENHOUSE_RELAY_MAINTENANCE) || defined(GREENHOUSE_LORA_GATEWAY)
 
 #include "GreenhouseHeaters.h"
+#include "GreenhouseWeb.h"
 #include <WebServer.h>
 #include <errno.h>
 #include <math.h>
@@ -53,7 +54,8 @@ bool parseAction(const String& text, uint8_t& action) {
   return true;
 }
 
-void showActions(WebServer& web, const char* name, unsigned trigger, uint8_t selected) {
+template<typename Output>
+void showActions(Output& web, const char* name, unsigned trigger, uint8_t selected) {
   char html[208];
   snprintf(html, sizeof(html), "<select name=\"%s%u\">", name, trigger);
   web.sendContent(html);
@@ -203,8 +205,11 @@ void gh::sendHeaterJobs(WebServer& web, const HeaterJob* jobs, unsigned count) {
   web.send(200, "application/json", json);
 }
 
-void gh::showHeaterForms(WebServer& web, const String& csrf, const HeaterConfig& data,
-                         uint32_t peerSession, uint16_t peerRevision, bool showInterval) {
+namespace {
+
+template<typename Output>
+void writeHeaterForms(Output& web, const String& csrf, const gh::HeaterConfig& data,
+                      uint32_t peerSession, uint16_t peerRevision, bool showInterval) {
   char peerFields[130]{};
   if (peerSession) {
     snprintf(peerFields, sizeof(peerFields),
@@ -328,6 +333,17 @@ for (const form of [document.getElementById('heater-send'), document.getElementB
 }
 </script>
 )HTML"));
+}
+
+}  // namespace
+
+void gh::showHeaterForms(WebServer& web, const String& csrf, const HeaterConfig& data,
+                         uint32_t peerSession, uint16_t peerRevision, bool showInterval) {
+  writeHeaterForms(web, csrf, data, peerSession, peerRevision, showInterval);
+}
+
+void gh::showHeaterForms(HtmlResponse& page, const String& csrf, const HeaterConfig& data) {
+  writeHeaterForms(page, csrf, data, 0, 0, true);
 }
 
 #endif

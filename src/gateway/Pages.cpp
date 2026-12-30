@@ -569,7 +569,7 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
   constexpr bool useZigbeeSerial = false;
 #endif
   gh::appendPageHead(page, F("Greenhouse"));
-  page += F("<header><nav><strong>Greenhouse</strong><a href=\"/history\">History</a></nav></header>"
+  page += F("<header><nav><strong>Greenhouse</strong><a href=\"/history\">Dashboard</a></nav></header>"
             "<main><h1>Settings</h1>");
 #ifdef GREENHOUSE_LILYGO_OTA
   page += F("<p><a href=\"/firmware\">Upload firmware file (LAN)</a></p>");

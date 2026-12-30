@@ -16,12 +16,26 @@
 #include <mbedtls/base64.h>
 #include <mbedtls/platform_util.h>
 #include <mbedtls/sha256.h>
+#include <mbedtls/version.h>
 #include <memory>
 #include <new>
 
+#if defined(GREENHOUSE_RELAY_MAINTENANCE) || defined(GREENHOUSE_T190)
+#define GREENHOUSE_DEVICE_FIRMWARE_CATALOG
+#endif
+
 namespace {
 
-#ifdef GREENHOUSE_RELAY_MAINTENANCE
+#if defined(GREENHOUSE_UNIT_C6L)
+#define GREENHOUSE_DOWNLOAD_SOURCE "https://firmware.ste7an.nl/greenhouse/c6l-relay/"
+constexpr char CatalogTarget[] = "m5stack-unit-c6l-ble-relay";
+#elif defined(GREENHOUSE_T190_RELAY)
+#define GREENHOUSE_DOWNLOAD_SOURCE "https://firmware.ste7an.nl/greenhouse/t190-relay/"
+constexpr char CatalogTarget[] = "heltec-t190-ble-relay";
+#elif defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+#define GREENHOUSE_DOWNLOAD_SOURCE "https://firmware.ste7an.nl/greenhouse/t190-gateway/"
+constexpr char CatalogTarget[] = "heltec-t190-wifi-gateway";
+#elif defined(GREENHOUSE_RELAY_MAINTENANCE)
 #define GREENHOUSE_DOWNLOAD_SOURCE "https://firmware.ste7an.nl/greenhouse/relay/"
 constexpr char CatalogTarget[] = "ttgo-lora-relay-ota";
 #else
@@ -32,12 +46,24 @@ constexpr char Source[] = GREENHOUSE_DOWNLOAD_SOURCE;
 constexpr char PagePath[] = "/firmware/online";
 constexpr size_t MaxCatalogSize = 4096;
 
+#if MBEDTLS_VERSION_MAJOR >= 3
+constexpr auto shaStart = mbedtls_sha256_starts;
+constexpr auto shaUpdate = mbedtls_sha256_update;
+constexpr auto shaFinish = mbedtls_sha256_finish;
+#else
+constexpr auto shaStart = mbedtls_sha256_starts_ret;
+constexpr auto shaUpdate = mbedtls_sha256_update_ret;
+constexpr auto shaFinish = mbedtls_sha256_finish_ret;
+#endif
+
 struct Download {
   String filename;
   char username[65]{};
   char password[129]{};
-#ifdef GREENHOUSE_RELAY_MAINTENANCE
+#ifdef GREENHOUSE_DEVICE_FIRMWARE_CATALOG
   bool listOnly = false;
+#endif
+#ifdef GREENHOUSE_RELAY_MAINTENANCE
   bool localRequest = false;
 #endif
 
@@ -56,7 +82,7 @@ using Phase = gh::FirmwareDownloadPhase;
 std::atomic<uint32_t> progressState{0};
 using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
 
-#ifdef GREENHOUSE_RELAY_MAINTENANCE
+#ifdef GREENHOUSE_DEVICE_FIRMWARE_CATALOG
 SemaphoreHandle_t catalogLock;
 uint32_t catalogRequest;
 bool catalogPending;
@@ -203,7 +229,7 @@ const char* readManifest(const Download& job, size_t maxImageSize, Release& rele
   return "That firmware filename is not in the protected catalog.";
 }
 
-#ifdef GREENHOUSE_RELAY_MAINTENANCE
+#ifdef GREENHOUSE_DEVICE_FIRMWARE_CATALOG
 const char* loadChoices(const Download& job, size_t maxImageSize, char*& choices) {
   Json doc(nullptr, cJSON_Delete);
   if (const char* error = fetchManifest(job, doc)) return error;
@@ -224,7 +250,7 @@ const char* loadChoices(const Download& job, size_t maxImageSize, char*& choices
     if (!cJSON_AddStringToObject(entry, "file", file->valuestring) ||
         !cJSON_AddStringToObject(entry, "version", version->valuestring)) return "Not enough memory to list firmware.";
   }
-  if (!cJSON_GetArraySize(options.get())) return "The catalog contains no compatible relay firmware.";
+  if (!cJSON_GetArraySize(options.get())) return "The catalog contains no compatible firmware.";
   choices = cJSON_PrintUnformatted(options.get());
   return choices ? nullptr : "Not enough memory to list firmware.";
 }
@@ -278,14 +304,14 @@ const char* writeFirmware(const Download& job, const esp_partition_t* partition,
   }
   mbedtls_sha256_context sha;
   mbedtls_sha256_init(&sha);
-  bool ok = mbedtls_sha256_starts_ret(&sha, 0) == 0;
+  bool ok = shaStart(&sha, 0) == 0;
   unsigned char digest[32]{};
   size_t received = 0;
   char buffer[2048];
   setProgress(Phase::Downloading);
   while (ok && received < release.size) {
     const int count = http.read(buffer, min(sizeof(buffer), release.size - received));
-    if (count <= 0 || mbedtls_sha256_update_ret(&sha, reinterpret_cast<const unsigned char*>(buffer), count) != 0 ||
+    if (count <= 0 || shaUpdate(&sha, reinterpret_cast<const unsigned char*>(buffer), count) != 0 ||
         esp_ota_write(ota, buffer, count) != ESP_OK) {
       ok = false;
       break;
@@ -297,7 +323,7 @@ const char* writeFirmware(const Download& job, const esp_partition_t* partition,
     statusText = "Verifying the firmware image.";
     setProgress(Phase::Verifying, 100);
   }
-  ok = ok && http.complete() && mbedtls_sha256_finish_ret(&sha, digest) == 0;
+  ok = ok && http.complete() && shaFinish(&sha, digest) == 0;
   mbedtls_sha256_free(&sha);
 
   char digestHex[65]{};
@@ -330,11 +356,15 @@ void downloadTask(void* context) {
     tunnelPaused = gh::pauseRelayTunnel();
     if (!tunnelPaused) error = "Could not release the remote tunnel for the firmware request. Try again.";
   }
+#endif
+#ifdef GREENHOUSE_DEVICE_FIRMWARE_CATALOG
   if (job->listOnly) {
     char* choices = nullptr;
     if (!error) error = loadChoices(*job, partition->size, choices);
     job.reset();
+#ifdef GREENHOUSE_RELAY_MAINTENANCE
     if (tunnelPaused) gh::resumeRelayTunnel();
+#endif
     finishCatalog(choices, error);
     gh::releaseFirmwareWriter();
     vTaskDelete(nullptr);
@@ -395,31 +425,29 @@ void showStatus(WebServer& web) {
 }
 
 void showPage(WebServer& web, const String& csrf) {
-  web.sendHeader("Cache-Control", "no-store");
-  web.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  web.send(200, "text/html; charset=utf-8", "");
-  web.sendContent_P(gh::PageStart);
-  web.sendContent_P(PSTR("Greenhouse online firmware"));
-  web.sendContent_P(gh::PageStyleAndBody);
+  gh::HtmlResponse page(web, 10000);
+  page.sendContent_P(gh::PageStart);
+  page.sendContent_P(PSTR("Greenhouse online firmware"));
+  page.sendContent_P(gh::PageStyleAndBody);
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
-  web.sendContent_P(PSTR("<header><nav><strong>Greenhouse relay</strong>"
+  page.sendContent_P(PSTR("<header><nav><strong>Greenhouse relay</strong>"
                         "<a href='../'>Dashboard</a></nav></header>"));
 #else
-  web.sendContent_P(PSTR("<header><nav><strong>Greenhouse</strong>"
+  page.sendContent_P(PSTR("<header><nav><strong>Greenhouse</strong>"
                         "<a href='../settings'>Settings</a></nav></header>"));
 #endif
-  web.sendContent_P(PSTR(
+  page.sendContent_P(PSTR(
       "<main><h1>Online firmware update</h1><section>"
       "<p id='version' class='muted'></p>"
       "<p><a href='" GREENHOUSE_DOWNLOAD_SOURCE "index.html' target='_blank' rel='noopener'>"
       "List available firmware</a></p><p id='status' role='status'>"));
   const char* message = statusText.load();
-  web.sendContent(message, strlen(message));
-  web.sendContent_P(PSTR(
+  page.sendContent(message, strlen(message));
+  page.sendContent_P(PSTR(
       "</p><progress id='progress' max='100' aria-label='Firmware download' hidden></progress>"
       "<form method='post'><input type='hidden' name='csrf' value='"));
-  web.sendContent(csrf);
-  web.sendContent_P(PSTR(R"HTML('>
+  page.sendContent(csrf);
+  page.sendContent_P(PSTR(R"HTML('>
 <label id='firmware-label' for='firmware-filename'>Firmware</label>
 <select id='firmware' name='file' required hidden disabled><option value=''>Choose firmware</option></select>
 <input id='firmware-filename' name='file' placeholder='firmware.bin' maxlength='48' required>
@@ -429,11 +457,11 @@ void showPage(WebServer& web, const String& csrf) {
 <input id='firmware-password' name='password' type='password' maxlength='128' required>
 <p class='muted'>After a successful update, use this same password for local OTA.</p>
 )HTML"));
-#ifdef GREENHOUSE_RELAY_MAINTENANCE
-  web.sendContent_P(PSTR("<button type='button' id='load-firmware-list'>Load firmware list</button>"
+#ifdef GREENHOUSE_DEVICE_FIRMWARE_CATALOG
+  page.sendContent_P(PSTR("<button type='button' id='load-firmware-list'>Load firmware list</button>"
                         "<p id='catalog-status' class='muted' role='status'></p>"));
 #endif
-  web.sendContent_P(PSTR(R"HTML(
+  page.sendContent_P(PSTR(R"HTML(
 <button id='install'>Download and install</button></form></section></main>
 <script>
 const statusLine = document.getElementById('status');
@@ -452,6 +480,7 @@ function showFirmwareChoices(releases) {
     firmware.append(new Option(release.version + ' (' + release.file + ')', release.file));
   }
   if (selected && Array.from(firmware.options).some(option => option.value === selected)) firmware.value = selected;
+  else if (releases.length === 1) firmware.selectedIndex = 1;
   document.getElementById('firmware-label').htmlFor = 'firmware';
   filename.disabled = true;
   filename.hidden = true;
@@ -473,8 +502,8 @@ let activePhase;
 let versionBeforeUpdate;
 let completion;
 )HTML"));
-#ifdef GREENHOUSE_RELAY_MAINTENANCE
-  web.sendContent_P(PSTR(R"HTML(
+#ifdef GREENHOUSE_DEVICE_FIRMWARE_CATALOG
+  page.sendContent_P(PSTR(R"HTML(
 loadList.onclick = async () => {
   if (loadingList || activePhase) return;
   const user = document.getElementById('download-user');
@@ -498,7 +527,7 @@ loadList.onclick = async () => {
       if (response.status === 202) continue;
       if (!response.ok) throw new Error(await response.text());
       if (!showFirmwareChoices(await response.json())) throw new Error('No compatible firmware is available.');
-      catalogStatus.textContent = 'Choose a firmware version above.';
+      catalogStatus.textContent = firmware.value ? 'Firmware list loaded.' : 'Choose a firmware version above.';
       return;
     } while (Date.now() < deadline);
     throw new Error('The firmware server did not respond in time.');
@@ -511,7 +540,7 @@ loadList.onclick = async () => {
 };
 )HTML"));
 #endif
-  web.sendContent_P(PSTR(R"HTML(
+  page.sendContent_P(PSTR(R"HTML(
 async function refreshProgress() {
   try {
     const response = await fetch(window.location.pathname + '/status', {cache: 'no-store'});
@@ -550,7 +579,7 @@ loadFirmwareChoices();
 refreshProgress();
 </script></body></html>
 )HTML"));
-  web.sendContent("");
+  page.finish();
 }
 
 void queueDownload(WebServer& web, const String& csrf) {
@@ -559,7 +588,7 @@ void queueDownload(WebServer& web, const String& csrf) {
     web.send(403, "text/plain", "Reopen the firmware update page and retry.");
     return;
   }
-#ifdef GREENHOUSE_RELAY_MAINTENANCE
+#ifdef GREENHOUSE_DEVICE_FIRMWARE_CATALOG
   const String catalog = web.arg("catalog");
   const bool listOnly = catalog == "load";
   if (catalog.length() && !listOnly) {
@@ -586,8 +615,10 @@ void queueDownload(WebServer& web, const String& csrf) {
   auto job = std::unique_ptr<Download>(valid ? new (std::nothrow) Download : nullptr);
   if (job) {
     job->filename = filename;
-#ifdef GREENHOUSE_RELAY_MAINTENANCE
+#ifdef GREENHOUSE_DEVICE_FIRMWARE_CATALOG
     job->listOnly = listOnly;
+#endif
+#ifdef GREENHOUSE_RELAY_MAINTENANCE
     const IPAddress peer = web.client().remoteIP();
     job->localRequest = peer != WiFi.localIP() && peer != IPAddress(127, 0, 0, 1);
 #endif
@@ -603,7 +634,7 @@ void queueDownload(WebServer& web, const String& csrf) {
     web.send(409, "text/plain", "A firmware operation is already in progress.");
     return;
   }
-#ifdef GREENHOUSE_RELAY_MAINTENANCE
+#ifdef GREENHOUSE_DEVICE_FIRMWARE_CATALOG
   uint32_t request = 0;
   if (listOnly) {
     request = esp_random();
@@ -624,7 +655,7 @@ void queueDownload(WebServer& web, const String& csrf) {
   Download* pending = job.release();
   if (xTaskCreate(downloadTask, "firmware-pull", 8192, pending, 1, nullptr) != pdPASS) {
     delete pending;
-#ifdef GREENHOUSE_RELAY_MAINTENANCE
+#ifdef GREENHOUSE_DEVICE_FIRMWARE_CATALOG
     if (listOnly) {
       finishCatalog(nullptr, "Not enough memory to load the firmware list.");
       gh::releaseFirmwareWriter();
@@ -638,7 +669,7 @@ void queueDownload(WebServer& web, const String& csrf) {
     web.send(503, "text/plain", statusText.load());
     return;
   }
-#ifdef GREENHOUSE_RELAY_MAINTENANCE
+#ifdef GREENHOUSE_DEVICE_FIRMWARE_CATALOG
   if (listOnly) {
     web.send(202, "text/plain", String(request));
     return;
@@ -656,7 +687,7 @@ gh::FirmwareDownloadProgress gh::firmwareDownloadProgress() {
 }
 
 void gh::registerFirmwareDownload(WebServer& web, const String& csrf) {
-#ifdef GREENHOUSE_RELAY_MAINTENANCE
+#ifdef GREENHOUSE_DEVICE_FIRMWARE_CATALOG
   catalogLock = xSemaphoreCreateMutex();
 #endif
   web.on(PagePath, HTTP_GET, [&web, &csrf] { showPage(web, csrf); });
