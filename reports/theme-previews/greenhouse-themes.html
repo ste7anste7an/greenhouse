@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Greenhouse dashboard themes</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #edece7; color: #242d27; font: 15px system-ui, sans-serif; }
+  main { max-width: 1540px; margin: auto; padding: 38px clamp(16px, 3vw, 46px); }
+  h1 { margin: 0; font: 400 clamp(36px, 5vw, 57px)/1.04 Georgia, serif; letter-spacing: -.035em; }
+  .intro { margin: 10px 0 29px; color: #51594f; }
+  .gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px), 1fr)); gap: 25px 22px; }
+  .theme-title { margin: 0 0 9px; font-size: 15px; font-weight: 650; }
+  .dashboard {
+    overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius, 11px);
+    background: var(--page); color: var(--ink);
+  }
+  .dashboard-header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 5px 12px; padding: 12px 15px; background: var(--header); color: var(--header-ink, #fff);
+  }
+  .dashboard-header strong { font: var(--brand, 650 16px system-ui, sans-serif); }
+  .dashboard-nav { display: flex; flex-wrap: wrap; gap: 5px 10px; font-size: 11px; }
+  .dashboard-nav span:first-child { font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
+  .dashboard-body { display: grid; gap: 10px; padding: 11px; }
+  .panel { padding: 12px; background: var(--card); border: 1px solid var(--border); border-radius: var(--card-radius, 7px); }
+  .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .metrics p { margin: 0; color: var(--muted); font-size: 12px; }
+  .metrics strong { display: block; margin-top: 3px; font-size: 29px; line-height: 1.15; letter-spacing: -.035em; color: var(--temp, var(--ink)); }
+  .metrics strong small { font-size: 14px; letter-spacing: 0; }
+  .metrics .humidity strong { color: var(--humidity, var(--ink)); }
+  .status {
+    display: flex; flex-wrap: wrap; gap: 5px 11px; padding: 9px 2px 0; font-size: 11px; color: var(--muted);
+  }
+  .status::before { content: ""; flex: 0 0 6px; height: 6px; align-self: center; margin-right: -6px; background: var(--online, var(--line)); border-radius: 50%; }
+  .heater-on { color: var(--heater, var(--ink)); font-weight: 650; }
+  .chart-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 7px; margin-bottom: 5px; }
+  .chart-header h3 { margin: 0; font-size: 14px; }
+  select {
+    border: 1px solid var(--border); border-radius: var(--card-radius, 7px); background: var(--card); color: var(--ink);
+    font: inherit; font-size: 11px; padding: 4px 5px;
+  }
+  select:focus-visible { outline: 2px solid var(--line); outline-offset: 2px; }
+  canvas { display: block; width: 100%; height: 106px; }
+
+  .glasshouse {
+    --page: #e6f4ee; --card: #fff; --border: #9dc2b2; --ink: #173c36; --muted: #435d55;
+    --header: repeating-linear-gradient(90deg, transparent 0 83px, #fff2 83px 84px), linear-gradient(120deg, #275950 17%, #417469 17% 23%, #275950 23% 69%, #32665b 69% 75%, #275950 75%);
+    --line: #268570; --card-radius: 4px;
+  }
+  .terracotta {
+    --page: #f3eadc; --card: #fffaf0; --border: #d3c4ae; --ink: #2b3c2b; --muted: #535c48;
+    --header: #54684d; --temp: #9a492c; --humidity: #286859; --heater: #9a492c;
+    --line: #a75437; --online: #54784b; --radius: 15px; --card-radius: 10px;
+  }
+  .seed-packet {
+    --page: #efe7c9; --card: #fcf4da; --border: #63764f; --ink: #213e2c; --muted: #475841;
+    --header: #f8efcf; --header-ink: #213e2c; --brand: 700 20px Georgia, serif;
+    --line: #496447; --radius: 3px; --card-radius: 1px;
+  }
+  .seed-packet .dashboard-header { border-bottom: 3px double var(--border); }
+  .seed-packet .metrics p { font-size: 10px; text-transform: uppercase; letter-spacing: .075em; }
+  .seed-packet .metrics strong, .seed-packet .chart-header h3 { font-family: Georgia, serif; }
+  .garden-bench {
+    --page: #ece5dc; --card: #fffcf5; --border: #d2c4ae; --ink: #243d2b; --muted: #535b4b;
+    --header: repeating-linear-gradient(0deg, #d6bea0 0 1px, #e1ceb5 1px 3px, #e9dac4 3px 16px);
+    --header-ink: #203528; --brand: 750 16px system-ui, sans-serif; --line: #355a3b; --card-radius: 5px;
+  }
+  .garden-bench select { background: #375541; border-color: #375541; color: #fff; }
+  .dusk {
+    --page: #12241c; --card: #20392d; --border: #416653; --ink: #f3f5e5; --muted: #b7cbbd;
+    --header: #173126; --header-ink: #fbdea7; --temp: #ffd68f; --humidity: #c1e4d7;
+    --line: #efb961; --online: #8ed3a8; --heater: #ffd68f; color-scheme: dark;
+  }
+  .dusk .heater-on { text-shadow: 0 0 8px #f4ba6d66; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Greenhouse dashboard themes</h1>
+  <p class="intro">Five CSS themes using the same sample readings.</p>
+  <div class="gallery"></div>
+</main>
+<template>
+  <article>
+    <h2 class="theme-title"></h2>
+    <div class="dashboard">
+      <header class="dashboard-header">
+        <strong>Greenhouse</strong>
+        <div class="dashboard-nav"><span>Dashboard</span><span>Settings</span><span>LoRa link</span><span>Heaters</span></div>
+      </header>
+      <div class="dashboard-body">
+        <div>
+          <div class="metrics">
+            <section class="panel"><p>Latest temperature</p><strong>19.8 <small>°C</small></strong></section>
+            <section class="panel humidity"><p>Relative humidity</p><strong>58.2 <small>% RH</small></strong></section>
+          </div>
+          <div class="status">
+            <span>Remote connected</span><span>BLE battery 86%</span><span class="heater-on">H1 on</span><span>H2 off</span>
+          </div>
+        </div>
+        <section class="panel">
+          <div class="chart-header">
+            <h3>History chart</h3>
+            <select aria-label="Sample chart measurement">
+              <option value="temperature">Temperature (°C)</option>
+              <option value="humidity">Humidity (% RH)</option>
+            </select>
+          </div>
+          <canvas role="img"></canvas>
+        </section>
+      </div>
+    </div>
+  </article>
+</template>
+<script>
+  const themes = [
+    ['Glasshouse', 'glasshouse'],
+    ['Terracotta and sage', 'terracotta'],
+    ['Seed packet', 'seed-packet'],
+    ['Garden bench', 'garden-bench'],
+    ['Greenhouse at dusk', 'dusk']
+  ];
+  const readings = {
+    temperature: { range: [14, 22], label: 'Temperature', values: [15.1, 15.0, 15.4, 15.2, 15.7, 16.3, 16.1, 17.0, 18.0, 18.9, 18.6, 19.5, 20.2, 19.8, 20.3, 19.8] },
+    humidity: { range: [50, 70], label: 'Relative humidity', values: [65, 66, 65, 66, 64, 63, 64, 61, 60, 59, 60, 58, 57, 58, 57, 58.2] }
+  };
+  const gallery = document.querySelector('.gallery');
+  const prototype = document.querySelector('template');
+
+  function drawChart(canvas, measurement) {
+    const { width, height } = canvas.getBoundingClientRect();
+    const density = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * density);
+    canvas.height = Math.round(height * density);
+    const context = canvas.getContext('2d');
+    context.scale(density, density);
+    const style = getComputedStyle(canvas);
+    const [min, max] = readings[measurement].range;
+    const values = readings[measurement].values;
+    const left = 24, right = width - 8, top = 10, bottom = height - 19;
+    canvas.setAttribute('aria-label', readings[measurement].label + ' sample history chart');
+    context.font = '10px system-ui';
+    context.fillStyle = style.getPropertyValue('--muted');
+    context.strokeStyle = style.getPropertyValue('--border');
+    context.globalAlpha = .55;
+    for (const fraction of [0, .5, 1]) {
+      const y = top + fraction * (bottom - top);
+      context.fillText(max - fraction * (max - min), 2, y + 3);
+      context.beginPath();
+      context.moveTo(left, y);
+      context.lineTo(right, y);
+      context.stroke();
+    }
+    context.globalAlpha = 1;
+    for (const [position, label] of [[left, '06:00'], [(left + right) / 2 - 13, '09:00'], [right - 26, '12:00']]) {
+      context.fillText(label, position, height - 3);
+    }
+    const lineColor = style.getPropertyValue('--line').trim();
+    const points = values.map((value, index) => [
+      left + index / (values.length - 1) * (right - left),
+      bottom - (value - min) / (max - min) * (bottom - top)
+    ]);
+    context.beginPath();
+    points.forEach(([x, y], index) => index ? context.lineTo(x, y) : context.moveTo(x, y));
+    context.strokeStyle = lineColor;
+    context.lineWidth = 2;
+    context.lineJoin = 'round';
+    context.stroke();
+    context.lineTo(right, bottom);
+    context.lineTo(left, bottom);
+    context.closePath();
+    context.fillStyle = lineColor + '26';
+    context.fill();
+    const [x, y] = points.at(-1);
+    context.beginPath();
+    context.arc(x, y, 3, 0, Math.PI * 2);
+    context.fillStyle = lineColor;
+    context.fill();
+  }
+
+  themes.forEach(([title, theme]) => {
+    const article = prototype.content.firstElementChild.cloneNode(true);
+    article.querySelector('h2').textContent = title;
+    article.querySelector('.dashboard').classList.add(theme);
+    const canvas = article.querySelector('canvas');
+    const select = article.querySelector('select');
+    const draw = () => drawChart(canvas, select.value);
+    gallery.append(article);
+    select.addEventListener('change', draw);
+    new ResizeObserver(draw).observe(canvas);
+  });
+</script>
+</body>
+</html>

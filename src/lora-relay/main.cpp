@@ -7,11 +7,16 @@
 #if defined(GREENHOUSE_T190_RELAY) || defined(GREENHOUSE_UNIT_C6L)
 #include "Sx1262Radio.h"
 #endif
+#ifdef GREENHOUSE_UNIT_C6L
+#include <esp_system.h>
+#include <mbedtls/platform_util.h>
+#endif
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
 #include "HeaterLora.h"
 #include "RelayHeaters.h"
 #endif
 #ifdef GREENHOUSE_UNIT_C6L
+#include "UnitC6lBleGatt.h"
 #include "UnitC6lRelayDisplay.h"
 #elif defined(GREENHOUSE_TTGO_LORA)
 #include "TtgoLoraDisplay.h"
@@ -42,6 +47,34 @@ bool loopbackRequested = false;
 gh::LoraReport report{};
 uint8_t sensorAddress[6]{};
 bool sensorSelected = false;
+constexpr uint8_t AutomaticSensor[6]{};
+#ifdef GREENHOUSE_UNIT_C6L
+constexpr char BleConfigKey[] = "bleConfig";
+constexpr char BleDirectConfigKey[] = "bleDirect";
+constexpr uint8_t TokenSaved = 1;
+constexpr uint8_t DirectEnabled = 2;
+struct SensorBindKey {
+  uint8_t address[6]{};
+  uint8_t bindKey[16]{};
+};
+struct SensorDeviceToken {
+  uint8_t bytes[gh::XiaomiDeviceTokenBytes]{};
+  uint8_t flags = 0;
+};
+struct SensorConfig {
+  uint8_t selected[6]{};
+  SensorBindKey keys[gh::RelayBleBindKeyCapacity]{};
+  SensorDeviceToken tokens[gh::RelayBleBindKeyCapacity]{};
+};
+static_assert(sizeof(SensorBindKey) == 22);
+constexpr size_t LegacyBleConfigBytes = 6 + 22 * gh::RelayBleBindKeyCapacity;
+static_assert(offsetof(SensorConfig, tokens) == LegacyBleConfigBytes);
+static_assert(sizeof(SensorConfig) == LegacyBleConfigBytes + 13 * gh::RelayBleBindKeyCapacity);
+SensorConfig sensorConfig;
+bool sensorSelectionPending;
+portMUX_TYPE sensorSelectionLock = portMUX_INITIALIZER_UNLOCKED;
+SemaphoreHandle_t sensorSettingsLock;
+#endif
 uint32_t nextReportAt = 0;
 #if defined(GREENHOUSE_TTGO_LORA) || defined(GREENHOUSE_UNIT_C6L)
 uint32_t nextProbeAt = 0;
@@ -67,24 +100,106 @@ char usbLine[48]{};
 size_t usbLength = 0;
 bool usbOverflow = false;
 
+#ifdef GREENHOUSE_UNIT_C6L
+void printC6lHealth() {
+  Serial.printf("C6L reset reason %d, uptime %lu s, free heap %u bytes, minimum %u bytes.\r\n",
+                static_cast<int>(esp_reset_reason()), static_cast<unsigned long>(millis() / 1000),
+                ESP.getFreeHeap(), ESP.getMinFreeHeap());
+}
+#endif
+
 void printAddress(const uint8_t* address) {
   Serial.printf("%02X:%02X:%02X:%02X:%02X:%02X",
                 address[0], address[1], address[2], address[3], address[4], address[5]);
 }
 
-void selectSensor(const uint8_t* address) {
+void selectSensor(const uint8_t* address, const uint8_t* bindKey = nullptr, const uint8_t* deviceToken = nullptr) {
   memcpy(sensorAddress, address, sizeof(sensorAddress));
-  sensorSelected = true;
-  gh::followBleThermometer(sensorAddress);
+  sensorSelected = memcmp(sensorAddress, AutomaticSensor, sizeof(sensorAddress)) != 0;
+  gh::followBleThermometer(sensorAddress, bindKey);
+#ifdef GREENHOUSE_UNIT_C6L
+  gh::configureC6lBleGatt(sensorAddress, deviceToken);
+#else
+  (void)deviceToken;
+#endif
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
   gh::resetRelayHeaterTemperature();
 #endif
+  if (!sensorSelected) {
+    Serial.println("Following a single compatible BLE thermometer automatically.");
+    return;
+  }
   Serial.print("Following BLE thermometer ");
   printAddress(sensorAddress);
   Serial.println();
 }
 
+#ifdef GREENHOUSE_UNIT_C6L
+int findBindKey(const SensorConfig& config, const uint8_t* address) {
+  for (size_t i = 0; i < gh::RelayBleBindKeyCapacity; ++i) {
+    if (memcmp(config.keys[i].address, address, sizeof(AutomaticSensor)) == 0) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+void applySensorSelection() {
+  SensorBindKey selection;
+  SensorDeviceToken direct;
+  bool hasBindKey = false;
+  portENTER_CRITICAL(&sensorSelectionLock);
+  const bool pending = sensorSelectionPending;
+  if (pending) {
+    memcpy(selection.address, sensorConfig.selected, sizeof(selection.address));
+    if (memcmp(selection.address, AutomaticSensor, sizeof(selection.address)) != 0) {
+      const int slot = findBindKey(sensorConfig, selection.address);
+      if (slot >= 0) {
+        memcpy(selection.bindKey, sensorConfig.keys[slot].bindKey, sizeof(selection.bindKey));
+        hasBindKey = true;
+        direct = sensorConfig.tokens[slot];
+      }
+    }
+    sensorSelectionPending = false;
+  }
+  portEXIT_CRITICAL(&sensorSelectionLock);
+  if (pending) {
+    const bool directEnabled = (direct.flags & (TokenSaved | DirectEnabled)) == (TokenSaved | DirectEnabled);
+    selectSensor(selection.address, hasBindKey ? selection.bindKey : nullptr, directEnabled ? direct.bytes : nullptr);
+  }
+  mbedtls_platform_zeroize(selection.bindKey, sizeof(selection.bindKey));
+  mbedtls_platform_zeroize(direct.bytes, sizeof(direct.bytes));
+}
+
+bool loadSensorConfig() {
+  if (settings.isKey(BleDirectConfigKey) && settings.getBytesLength(BleDirectConfigKey) == sizeof(sensorConfig) &&
+      settings.getBytes(BleDirectConfigKey, &sensorConfig, sizeof(sensorConfig)) == sizeof(sensorConfig)) {
+    return true;
+  }
+  if (settings.isKey(BleConfigKey) && settings.getBytesLength(BleConfigKey) == LegacyBleConfigBytes &&
+      settings.getBytes(BleConfigKey, &sensorConfig, LegacyBleConfigBytes) == LegacyBleConfigBytes) {
+    return true;
+  }
+
+  // v1.8 stored the address in ble. v1.9 optionally appended its 16-byte key.
+  const size_t bytes = settings.getBytesLength("ble");
+  SensorBindKey legacy;
+  if ((bytes != sizeof(legacy.address) && bytes != sizeof(legacy)) ||
+      settings.getBytes("ble", &legacy, bytes) != bytes) return false;
+  memcpy(sensorConfig.selected, legacy.address, sizeof(sensorConfig.selected));
+  if (bytes == sizeof(legacy) && memcmp(legacy.address, AutomaticSensor, sizeof(legacy.address)) != 0) {
+    sensorConfig.keys[0] = legacy;
+  }
+  mbedtls_platform_zeroize(legacy.bindKey, sizeof(legacy.bindKey));
+  return true;
+}
+#endif
+
 void usbCommand(const char* line) {
+#ifdef GREENHOUSE_UNIT_C6L
+  if (strcmp(line, "STATUS") == 0) {
+    printC6lHealth();
+    return;
+  }
+#endif
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
   if (strcmp(line, "OTA PASSWORD") == 0) {
     gh::requestRelayOtaPassword();
@@ -108,7 +223,7 @@ void usbCommand(const char* line) {
     for (const auto& device : devices) {
       if (!device.detected) continue;
       printAddress(device.address);
-      Serial.printf("  %d dBm%s\n", device.rssi, device.encrypted ? "  encrypted" : "");
+      Serial.printf("  %d dBm%s\r\n", device.rssi, device.encrypted ? "  encrypted" : "");
     }
     return;
   }
@@ -117,15 +232,22 @@ void usbCommand(const char* line) {
   if (sscanf(line, "BLE SELECT %2hhx:%2hhx:%2hhx:%2hhx:%2hhx:%2hhx%n",
              &address[0], &address[1], &address[2], &address[3], &address[4], &address[5], &consumed) == 6 &&
       consumed && !line[consumed]) {
+#ifdef GREENHOUSE_UNIT_C6L
+    if (gh::saveRelayBleSelection(address) != gh::RelayBleSaveResult::Saved) {
+      Serial.println("Could not save BLE address");
+    }
+#else
     if (settings.putBytes("ble", address, sizeof(address)) == sizeof(address)) {
       selectSensor(address);
     } else {
       Serial.println("Could not save BLE address");
     }
+#endif
     return;
   }
   Serial.println("Commands: BLE LIST, BLE SELECT AA:BB:CC:DD:EE:FF, LORA CHECK");
 #ifdef GREENHOUSE_UNIT_C6L
+  Serial.println("STATUS: show reset reason, uptime, and heap.");
   Serial.println("Tap the user button to cycle through the overview, Wi-Fi IP, LoRa and BLE screens.");
   Serial.println("Hold the user button for five seconds to toggle maintenance Wi-Fi.");
 #elif defined(GREENHOUSE_T190_RELAY)
@@ -297,6 +419,9 @@ void noteLinkFailure() {
 void retryRadio() {
   radio.configure();
   state = State::Configure;
+#ifdef GREENHOUSE_UNIT_C6L
+  stateAt = millis();
+#endif
 }
 
 void checkRadio() {
@@ -328,10 +453,10 @@ void runLoopback() {
     }
   }
   if (count == Length && memcmp(received, Pattern, Length) == 0) {
-    Serial.printf("UART LOOPBACK PASS: %u/%u bytes matched at 115200 baud\n",
+    Serial.printf("UART LOOPBACK PASS: %u/%u bytes matched at 115200 baud\r\n",
                   static_cast<unsigned>(count), static_cast<unsigned>(Length));
   } else {
-    Serial.printf("UART LOOPBACK FAIL: received %u/%u bytes, exact echo required\n",
+    Serial.printf("UART LOOPBACK FAIL: received %u/%u bytes, exact echo required\r\n",
                   static_cast<unsigned>(count), static_cast<unsigned>(Length));
   }
 }
@@ -388,7 +513,7 @@ void serviceRadio() {
         sendPacket();
         state = State::Send;
       } else if (result == RelayRadio::Result::Ok) {
-        Serial.printf("LoRa %s %lu sent\n", sendingProbe ? "probe" : "report",
+        Serial.printf("LoRa %s %lu sent\r\n", sendingProbe ? "probe" : "report",
                       static_cast<unsigned long>(sendingProbe ? probeSequence : report.sequence));
         stateAt = now;
         state = State::Turnaround;
@@ -411,6 +536,14 @@ void serviceRadio() {
       }
       break;
     case State::Listen: {
+#ifdef GREENHOUSE_UNIT_C6L
+      if (result == RelayRadio::Result::Failed) {
+        countProbe();
+        noteLinkFailure();
+        retryRadio();
+        break;
+      }
+#endif
       uint8_t bytes[RelayRadio::MaxPayload];
       int rssi, snr;
       const size_t size = radio.take(bytes, sizeof(bytes), rssi, snr);
@@ -442,7 +575,7 @@ void serviceRadio() {
 #endif
         lastDownlinkRssi = rssi;
         lastDownlinkSnr = snr;
-        Serial.printf("LoRa acknowledgement %lu: %d dBm, SNR %d dB\n",
+        Serial.printf("LoRa acknowledgement %lu: %d dBm, SNR %d dB\r\n",
                       static_cast<unsigned long>(sequence), rssi, snr);
         state = State::Idle;
       } else if (now - stateAt >= 2200) {
@@ -460,6 +593,15 @@ void serviceRadio() {
         countProbe();
         Serial.println("No LoRa acknowledgement");
         noteLinkFailure();
+#ifdef GREENHOUSE_UNIT_C6L
+        // The radio completed TX and entered RX. An absent peer does not
+        // require resetting the chip and running its calibration again.
+        radio.sendMode();
+        if (radio.result() == RelayRadio::Result::Ok) {
+          state = State::Idle;
+          break;
+        }
+#endif
         stateAt = now;
         retryRadio();
       }
@@ -470,22 +612,111 @@ void serviceRadio() {
 
 }  // namespace
 
+#ifdef GREENHOUSE_UNIT_C6L
+void gh::relayBleSelection(uint8_t (&address)[6]) {
+  portENTER_CRITICAL(&sensorSelectionLock);
+  memcpy(address, sensorConfig.selected, sizeof(address));
+  portEXIT_CRITICAL(&sensorSelectionLock);
+}
+
+bool gh::relayBleHasBindKey(const uint8_t* address) {
+  if (memcmp(address, AutomaticSensor, sizeof(AutomaticSensor)) == 0) return false;
+  portENTER_CRITICAL(&sensorSelectionLock);
+  const bool found = findBindKey(sensorConfig, address) >= 0;
+  portEXIT_CRITICAL(&sensorSelectionLock);
+  return found;
+}
+
+bool gh::relayBleHasDeviceToken(const uint8_t* address) {
+  if (memcmp(address, AutomaticSensor, sizeof(AutomaticSensor)) == 0) return false;
+  portENTER_CRITICAL(&sensorSelectionLock);
+  const int slot = findBindKey(sensorConfig, address);
+  const bool found = slot >= 0 && (sensorConfig.tokens[slot].flags & TokenSaved);
+  portEXIT_CRITICAL(&sensorSelectionLock);
+  return found;
+}
+
+void gh::relayBleSavedAddresses(uint8_t (&addresses)[RelayBleBindKeyCapacity][6]) {
+  portENTER_CRITICAL(&sensorSelectionLock);
+  for (size_t i = 0; i < RelayBleBindKeyCapacity; ++i) {
+    memcpy(addresses[i], sensorConfig.keys[i].address, sizeof(addresses[i]));
+  }
+  portEXIT_CRITICAL(&sensorSelectionLock);
+}
+
+gh::RelayBleSaveResult gh::saveRelayBleSelection(const uint8_t (&address)[6], const uint8_t* bindKey,
+                                               const uint8_t* deviceToken, RelayBleGattMode mode) {
+  const bool manual = memcmp(address, AutomaticSensor, sizeof(address)) != 0;
+  if (!manual && (bindKey || deviceToken || mode == RelayBleGattMode::Direct)) return RelayBleSaveResult::Failed;
+  if (!sensorSettingsLock || xSemaphoreTake(sensorSettingsLock, 0) != pdTRUE) return RelayBleSaveResult::Failed;
+  int slot = manual ? findBindKey(sensorConfig, address) : -1;
+  if (bindKey && slot < 0) {
+    slot = findBindKey(sensorConfig, AutomaticSensor);
+    if (slot < 0) {
+      xSemaphoreGive(sensorSettingsLock);
+      return RelayBleSaveResult::KeyStoreFull;
+    }
+  }
+  if ((deviceToken && slot < 0) ||
+      (mode == RelayBleGattMode::Direct && !deviceToken &&
+       (slot < 0 || !(sensorConfig.tokens[slot].flags & TokenSaved)))) {
+    xSemaphoreGive(sensorSettingsLock);
+    return RelayBleSaveResult::TokenRequired;
+  }
+  SensorConfig next = sensorConfig;
+  memcpy(next.selected, address, sizeof(next.selected));
+  if (bindKey) {
+    memcpy(next.keys[slot].address, address, sizeof(next.keys[slot].address));
+    memcpy(next.keys[slot].bindKey, bindKey, sizeof(next.keys[slot].bindKey));
+  }
+  if (slot >= 0) {
+    auto& direct = next.tokens[slot];
+    if (deviceToken) {
+      memcpy(direct.bytes, deviceToken, sizeof(direct.bytes));
+      direct.flags |= TokenSaved | DirectEnabled;
+    }
+    if (mode == RelayBleGattMode::Direct) direct.flags |= DirectEnabled;
+    else if (mode == RelayBleGattMode::Broadcast) direct.flags &= ~DirectEnabled;
+  }
+  const bool changed = memcmp(&next, &sensorConfig, sizeof(next)) != 0;
+  const bool saved = !changed || settings.putBytes(BleDirectConfigKey, &next, sizeof(next)) == sizeof(next);
+  if (changed && saved) {
+    // Apply the persisted choice in the main loop, which owns heater and sampling state.
+    portENTER_CRITICAL(&sensorSelectionLock);
+    sensorConfig = next;
+    sensorSelectionPending = true;
+    portEXIT_CRITICAL(&sensorSelectionLock);
+  }
+  mbedtls_platform_zeroize(next.keys, sizeof(next.keys));
+  mbedtls_platform_zeroize(next.tokens, sizeof(next.tokens));
+  xSemaphoreGive(sensorSettingsLock);
+  return saved ? RelayBleSaveResult::Saved : RelayBleSaveResult::Failed;
+}
+#endif
+
 void setup() {
   Serial.begin(115200);
 #if defined(GREENHOUSE_RELAY_MAINTENANCE) && !defined(GREENHOUSE_UNIT_C6L)
   gh::reserveRelayTlsMemory();
 #endif
 #ifdef GREENHOUSE_UNIT_C6L
+  printC6lHealth();
   gh::beginUnitC6lRelayDisplay();
 #elif defined(GREENHOUSE_TTGO_LORA)
   gh::beginTtgoLoraDisplay();
 #endif
   settings.begin("lora-relay", false);
+#ifdef GREENHOUSE_UNIT_C6L
+  sensorSettingsLock = xSemaphoreCreateMutex();
+  sensorSelectionPending = loadSensorConfig();
+  applySensorSelection();
+#else
   uint8_t savedAddress[6];
   if (settings.getBytesLength("ble") == sizeof(savedAddress) &&
       settings.getBytes("ble", savedAddress, sizeof(savedAddress)) == sizeof(savedAddress)) {
     selectSensor(savedAddress);
   }
+#endif
   gh::startBleScan();
   report.tag = gh::LoraReportTag;
   const uint64_t mac = ESP.getEfuseMac();
@@ -500,7 +731,7 @@ void setup() {
   gh::beginRelayHeaters();
   gh::beginRelayMaintenance();
 #endif
-  Serial.printf("Greenhouse LoRa relay %08lX. Type BLE LIST to see thermometers.\n",
+  Serial.printf("Greenhouse LoRa relay %08lX. Type BLE LIST to see thermometers.\r\n",
                 static_cast<unsigned long>(report.node));
 }
 
@@ -509,6 +740,9 @@ void loop() {
   gh::serviceRelayMaintenance();
 #endif
   serviceUsb();
+#ifdef GREENHOUSE_UNIT_C6L
+  applySensorSelection();
+#endif
   autoSelect(millis());
   serviceRadio();
 #ifdef GREENHOUSE_RELAY_MAINTENANCE

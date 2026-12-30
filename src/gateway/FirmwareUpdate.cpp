@@ -99,10 +99,6 @@ void resetUpload() {
 #endif
 }
 
-bool onHomeWifi(WebServer& web) {
-  return WiFi.status() == WL_CONNECTED && web.client().localIP() == WiFi.localIP();
-}
-
 void receiveUpload(WebServer& web) {
   const HTTPUpload& upload = web.upload();
   switch (upload.status) {
@@ -111,7 +107,7 @@ void receiveUpload(WebServer& web) {
         resetUpload();
         return;
       }
-      if (!onHomeWifi(web) || updatePassword.isEmpty() || web.header(UploadHeader) != "1" ||
+      if (!gh::firmwareUploadOnLan(web) || updatePassword.isEmpty() || web.header(UploadHeader) != "1" ||
           !web.authenticate("admin", updatePassword.c_str()) || upload.name != "firmware") {
         return;
       }
@@ -156,7 +152,7 @@ void receiveUpload(WebServer& web) {
 }
 
 void applyUpload(WebServer& web) {
-  if (!onHomeWifi(web) || web.header(UploadHeader) != "1") {
+  if (!gh::firmwareUploadOnLan(web) || web.header(UploadHeader) != "1") {
     web.send(403, "text/plain", "Open the firmware page on the home Wi-Fi network.");
     return;
   }
@@ -191,7 +187,15 @@ void applyUpload(WebServer& web) {
 
 }  // namespace
 
+bool gh::firmwareUploadOnLan(WebServer& web) {
+  return WiFi.status() == WL_CONNECTED && web.client().localIP() == WiFi.localIP();
+}
+
 #ifdef GREENHOUSE_UNIT_C6L
+bool gh::firmwareOperationBusy() {
+  return firmwareWriterBusy.load();
+}
+
 gh::FirmwareDownloadProgress gh::firmwareUpdateProgress() {
   const uint32_t upload = uploadProgress.load();
   if (upload) return {static_cast<FirmwareDownloadPhase>(upload >> 8), static_cast<uint8_t>(upload & 0xff)};
@@ -208,7 +212,7 @@ void gh::registerFirmwareUpdate(WebServer& web, Preferences& settings, bool sett
   const char* headers[] = {UploadHeader};
   web.collectHeaders(headers, 1);
   web.on(UpdatePath, HTTP_GET, [&web] {
-    if (!onHomeWifi(web)) {
+    if (!gh::firmwareUploadOnLan(web)) {
       web.send(403, "text/plain", "Firmware updates are available on home Wi-Fi.");
       return;
     }

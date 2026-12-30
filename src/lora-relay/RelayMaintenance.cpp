@@ -15,6 +15,7 @@ static constexpr char Esp32WifiPassword[] = "";
 #include "SetupWifi.h"
 #include "WifiSelector.h"
 #if defined(GREENHOUSE_UNIT_C6L)
+#include "UnitC6lBleGatt.h"
 #include "UnitC6lRelayDisplay.h"
 #elif defined(GREENHOUSE_T190_RELAY)
 #include "T190Board.h"
@@ -40,6 +41,10 @@ constexpr uint8_t MaintenanceButton = LEFT_BUTTON;  // S1 / GPIO0
 #endif
 constexpr uint32_t HoldMs = 5000;
 constexpr uint32_t WifiRetryMs = 60000;
+#ifdef GREENHOUSE_UNIT_C6L
+constexpr uint32_t WifiIdleTimeoutMs = 10 * 60 * 1000UL;
+uint32_t lastWebActivityAt;
+#endif
 constexpr char WifiConfigKey[] = "wifiConfig";
 struct RelayWifiConfig {
   char ssid[33];
@@ -65,6 +70,31 @@ String csrf;
 portMUX_TYPE snapshotLock = portMUX_INITIALIZER_UNLOCKED;
 gh::RelayMaintenanceStatus snapshot{0, 0, 0, 0, 0, gh::InvalidTemperature, gh::InvalidHumidity, 0, 0, false};
 
+#ifdef GREENHOUSE_UNIT_C6L
+bool trackMaintenanceRequest(WebServer& request, Middleware::Callback next) {
+  const String& path = request.uri();
+  // Background status polls from an open tab do not count as interaction.
+  const bool page = request.method() == HTTP_GET &&
+                    (path == "/" || path == "/settings" || path == "/firmware" || path == "/firmware/online");
+  const bool action = request.method() == HTTP_POST;
+  const bool handled = next();
+  const int status = request.responseCode();
+  if (handled && (page || action) && status >= 200 && status < 400) lastWebActivityAt = millis();
+  return handled;
+}
+
+void serviceWifiIdleTimeout() {
+  if (!wifiRequested.load()) return;
+  const uint32_t now = millis();
+  if (gh::firmwareOperationBusy() || gh::wifiScanInProgress()) {
+    lastWebActivityAt = now;
+  } else if (now - lastWebActivityAt >= WifiIdleTimeoutMs) {
+    wifiRequested = false;
+    Serial.println("Relay maintenance Wi-Fi idle for 10 minutes; turning it off.");
+  }
+}
+#endif
+
 gh::RelayMaintenanceStatus readSnapshot() {
   portENTER_CRITICAL(&snapshotLock);
   const auto copy = snapshot;
@@ -75,18 +105,24 @@ gh::RelayMaintenanceStatus readSnapshot() {
 void sendStatus() {
   const auto data = readSnapshot();
   const auto wifi = gh::relayMaintenanceWifi();
+#ifdef GREENHOUSE_UNIT_C6L
+  char gattField[112];
+  snprintf(gattField, sizeof(gattField), ",\"directBluetooth\":\"%s\"", gh::c6lBleGattStatus());
+#else
+  constexpr char gattField[] = "";
+#endif
   char response[600];
   const String temperature = gh::validTemperature(data.temperature) ? String(data.temperature / 100.0, 2) : String("null");
   const String humidity = data.humidity <= 10000 ? String(data.humidity / 100.0, 2) : String("null");
   snprintf(response, sizeof(response),
            "{\"temperature\":%s,\"humidity\":%s,\"loraOnline\":%s,\"reports\":%lu,"
            "\"reportReplies\":%lu,\"probes\":%lu,\"probeReplies\":%lu,\"transmitErrors\":%lu,"
-           "\"rssi\":%d,\"snr\":%d,\"ip\":\"%s\",\"tunnel\":%s,\"version\":\"%s\"}",
+           "\"rssi\":%d,\"snr\":%d,\"ip\":\"%s\",\"tunnel\":%s,\"version\":\"%s\"%s}",
            temperature.c_str(), humidity.c_str(), data.loraOnline ? "true" : "false",
            static_cast<unsigned long>(data.reports), static_cast<unsigned long>(data.reportReplies),
            static_cast<unsigned long>(data.probes), static_cast<unsigned long>(data.probeReplies),
            static_cast<unsigned long>(data.transmitErrors), data.downlinkRssi, data.downlinkSnr,
-           wifi.ip, gh::remoteTunnelConnected() ? "true" : "false", GREENHOUSE_WIFI_GATEWAY_VERSION);
+           wifi.ip, gh::remoteTunnelConnected() ? "true" : "false", GREENHOUSE_WIFI_GATEWAY_VERSION, gattField);
   web.sendHeader("Cache-Control", "no-store");
   web.send(200, "application/json", response);
 }
@@ -98,7 +134,15 @@ void showDashboard() {
   page.sendContent_P(gh::PageStyleAndBody);
   page.sendContent_P(PSTR(R"HTML(
 <header><nav><strong>Greenhouse relay</strong><a href="settings">Settings</a>
-<a href="firmware/online">Online update</a></nav></header>
+<a href="firmware/online">Online update</a>
+)HTML"));
+#ifdef GREENHOUSE_UNIT_C6L
+  if (gh::firmwareUploadOnLan(web)) {
+    page.sendContent_P(PSTR("<a href=\"/firmware\">Upload local firmware</a>"));
+  }
+#endif
+  page.sendContent_P(PSTR(R"HTML(
+</nav></header>
 <main>
   <section aria-label="Latest reading">
     <h1>Latest temperature</h1>
@@ -121,6 +165,11 @@ void showDashboard() {
   page.sendContent_P(PSTR(R"HTML(
   <section>
     <h2>Maintenance Wi-Fi</h2>
+)HTML"));
+#ifdef GREENHOUSE_UNIT_C6L
+  page.sendContent_P(PSTR("<p class='muted'>Wi-Fi turns off after 10 minutes without web activity.</p>"));
+#endif
+  page.sendContent_P(PSTR(R"HTML(
     <form action="wifi/off" method="post">
       <input type="hidden" name="csrf" value=")HTML"));
   page.sendContent(csrf);
@@ -158,12 +207,137 @@ bool viaSetupWifi() {
   return setupRunning.load() && web.client().localIP() == WiFi.softAPIP();
 }
 
+#ifdef GREENHOUSE_UNIT_C6L
+void formatThermometerAddress(const uint8_t* address, char (&text)[18]) {
+  snprintf(text, sizeof(text), "%02X:%02X:%02X:%02X:%02X:%02X",
+           address[0], address[1], address[2], address[3], address[4], address[5]);
+}
+
+bool recentlySeen(const gh::BleThermometer& device, uint32_t now) {
+  return device.detected && now - device.seenAt < gh::LoraBleTimeoutMs;
+}
+
+void appendBluetoothSettings(String& page) {
+  uint8_t selected[6];
+  gh::relayBleSelection(selected);
+  constexpr uint8_t automatic[6]{};
+  const bool hasSelection = memcmp(selected, automatic, sizeof(selected)) != 0;
+  gh::BleThermometer devices[gh::BleDiscoveryCapacity];
+  gh::nearbyBleThermometers(devices);
+  const uint32_t now = millis();
+
+  page += F("<section id='bluetooth-sensor'><h2>Bluetooth thermometer</h2>"
+            "<form method='post' action='settings/bluetooth'>"
+            "<input type='hidden' name='csrf' value='");
+  page += csrf;
+  page += F("'><label for='ble-address'>Thermometer</label><select name='bleAddress' id='ble-address'>"
+            "<option value=''>Automatic (one compatible thermometer)</option>");
+  bool selectedListed = false;
+  bool haveUsableDevice = false;
+  for (const auto& device : devices) {
+    if (!recentlySeen(device, now)) continue;
+    const bool current = memcmp(selected, device.address, sizeof(selected)) == 0;
+    const bool savedKey = device.mjwsd06mmc && gh::relayBleHasBindKey(device.address);
+    selectedListed |= current;
+    haveUsableDevice |= !device.encrypted || device.mjwsd06mmc;
+    char address[18];
+    formatThermometerAddress(device.address, address);
+    page += F("<option value='");
+    page += address;
+    page += '\'';
+    if (current) page += F(" selected");
+    else if (device.encrypted && !device.mjwsd06mmc) page += F(" disabled");
+    page += '>';
+    if (device.mjwsd06mmc) page += F("MJWSD06MMC · ");
+    page += address;
+    if (gh::validRssi(device.rssi)) {
+      page += F(" · ");
+      page += String(static_cast<int>(device.rssi));
+      page += F(" dBm");
+    }
+    if (gh::validTemperature(device.temperature) && now - device.temperatureAt < gh::LoraBleTimeoutMs) {
+      page += F(" · ");
+      page += String(device.temperature / 100.0, 1);
+      page += F(" °C");
+    } else if (device.mjwsd06mmc) {
+      if (device.bindKeyAccepted) page += F(" · Waiting for temperature");
+      else if (current && savedKey) page += F(" · Waiting for authenticated readings");
+      else if (savedKey) page += F(" · Saved bind key");
+      else page += F(" · Bind key required");
+    } else if (device.encrypted) {
+      page += F(" · Encrypted");
+    }
+    page += F("</option>");
+  }
+  uint8_t saved[gh::RelayBleBindKeyCapacity][6];
+  gh::relayBleSavedAddresses(saved);
+  for (const auto& address : saved) {
+    if (memcmp(address, automatic, sizeof(address)) == 0) continue;
+    bool listed = false;
+    for (const auto& device : devices) {
+      if (recentlySeen(device, now) && memcmp(address, device.address, sizeof(address)) == 0) {
+        listed = true;
+        break;
+      }
+    }
+    if (listed) continue;
+    const bool current = memcmp(selected, address, sizeof(address)) == 0;
+    selectedListed |= current;
+    char text[18];
+    formatThermometerAddress(address, text);
+    page += current ? F("<option selected value='") : F("<option value='");
+    page += text;
+    page += F("'>MJWSD06MMC · ");
+    page += text;
+    page += F(" · Saved bind key · Out of range</option>");
+  }
+  if (hasSelection && !selectedListed) {
+    char address[18];
+    formatThermometerAddress(selected, address);
+    page += F("<option selected value='");
+    page += address;
+    page += F("'>");
+    page += address;
+    page += F(" · Out of range</option>");
+  }
+  page += F("</select><label for='ble-key'>Xiaomi BLE bind key</label>"
+            "<input type='password' id='ble-key' name='bleKey' maxlength='32' "
+            "pattern='[0-9A-Fa-f]{32}' autocomplete='new-password'>"
+            "<p>Enter 32 hexadecimal characters for a new MJWSD06MMC. Leave blank to use its saved key.</p>"
+            "<label for='ble-mode'>Direct Bluetooth</label><select name='bleMode' id='ble-mode'>"
+            "<option value=''>Use saved setting</option>"
+            "<option value='direct'>Use direct readings when available</option>"
+            "<option value='broadcast'>Use broadcasts</option></select>"
+            "<label for='ble-token'>Xiaomi device token</label>"
+            "<input type='password' id='ble-token' name='bleToken' maxlength='24' "
+            "pattern='[0-9A-Fa-f]{24}' autocomplete='new-password'>"
+            "<p>Enter the 24-character TOKEN to enable direct readings. Leave blank to reuse a saved token.</p>"
+            "<button>Save thermometer</button></form>");
+  if (gh::relayBleHasDeviceToken(selected)) page += F("<p>A device token is saved for the selected thermometer.</p>");
+  page += F("<p>Direct Bluetooth · ");
+  page += gh::c6lBleGattStatus();
+  page += F("</p>");
+  if (gh::bleScanState() == gh::BleScanState::Failed) {
+    page += F("<p>Bluetooth scanning failed.</p>");
+  } else if (!haveUsableDevice) {
+    page += F("<p>No compatible thermometer seen. Bring it closer and refresh the list.</p>");
+  }
+  page += F("<p><a href='settings#bluetooth-sensor'>Refresh Bluetooth list</a></p></section>");
+}
+#endif
+
 void showWifiSettings() {
   String page;
   page.reserve(5600);
   gh::appendPageHead(page, F("Greenhouse relay settings"));
   page += F("<header><nav><strong>Greenhouse relay</strong><a href=\"./\">Dashboard</a></nav></header>"
             "<main><h1>Settings</h1><p><a href=\"firmware/online\">Online firmware update</a></p>");
+#ifdef GREENHOUSE_UNIT_C6L
+  if (gh::firmwareUploadOnLan(web)) {
+    page += F("<p><a href=\"/firmware\">Upload local firmware</a></p>");
+  }
+  appendBluetoothSettings(page);
+#endif
   gh::appendWifiSettings(page, F("settings/wifi"), csrf, wifiConfig.ssid, wifiConfig.password[0] != '\0');
   page += F("</main></body></html>");
   web.sendHeader("Cache-Control", "no-store");
@@ -176,6 +350,130 @@ bool authorizeWifiChange() {
   web.send(403, "text/plain", "Open Wi-Fi settings again and retry.");
   return false;
 }
+
+#ifdef GREENHOUSE_UNIT_C6L
+int hexDigit(char digit) {
+  if (digit >= '0' && digit <= '9') return digit - '0';
+  if (digit >= 'a' && digit <= 'f') return digit - 'a' + 10;
+  if (digit >= 'A' && digit <= 'F') return digit - 'A' + 10;
+  return -1;
+}
+
+template <size_t Size>
+bool parseBleSecret(const String& text, uint8_t (&key)[Size]) {
+  if (text.length() != 2 * sizeof(key)) return false;
+  for (size_t i = 0; i < sizeof(key); ++i) {
+    const int high = hexDigit(text[2 * i]);
+    const int low = hexDigit(text[2 * i + 1]);
+    if (high < 0 || low < 0) return false;
+    key[i] = static_cast<uint8_t>((high << 4) | low);
+  }
+  return true;
+}
+
+void saveBluetoothThermometer() {
+  if (!authorizeWifiChange()) return;
+  if (!web.hasArg("bleAddress")) {
+    web.send(400, "text/plain", "Choose a Bluetooth thermometer or Automatic.");
+    return;
+  }
+  const String value = web.arg("bleAddress");
+  uint8_t address[6]{};
+  bool requiresKey = false;
+  bool canKeepKey = false;
+  if (value.length()) {
+    uint8_t selected[6];
+    gh::relayBleSelection(selected);
+    char text[18];
+    formatThermometerAddress(selected, text);
+    const bool same = value == text && value != "00:00:00:00:00:00";
+    if (same) memcpy(address, selected, sizeof(address));
+
+    gh::BleThermometer devices[gh::BleDiscoveryCapacity];
+    gh::nearbyBleThermometers(devices);
+    const uint32_t now = millis();
+    bool found = same;
+    for (const auto& device : devices) {
+      if (!recentlySeen(device, now) || (device.encrypted && !device.mjwsd06mmc)) continue;
+      formatThermometerAddress(device.address, text);
+      if (value != text) continue;
+      memcpy(address, device.address, sizeof(address));
+      requiresKey = device.mjwsd06mmc;
+      found = true;
+      break;
+    }
+    if (!found) {
+      uint8_t saved[gh::RelayBleBindKeyCapacity][6];
+      gh::relayBleSavedAddresses(saved);
+      constexpr uint8_t automatic[6]{};
+      for (const auto& candidate : saved) {
+        if (memcmp(candidate, automatic, sizeof(candidate)) == 0) continue;
+        formatThermometerAddress(candidate, text);
+        if (value != text) continue;
+        memcpy(address, candidate, sizeof(address));
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      web.send(400, "text/plain", "Refresh Settings and choose a listed thermometer.");
+      return;
+    }
+    canKeepKey = gh::relayBleHasBindKey(address);
+    requiresKey |= canKeepKey;
+  }
+  String keyText = web.arg("bleKey");
+  const bool newKey = keyText.length() != 0;
+  uint8_t key[16]{};
+  const bool validKey = !newKey || (requiresKey && parseBleSecret(keyText, key));
+  if (newKey) mbedtls_platform_zeroize(keyText.begin(), keyText.length());
+  if (newKey && !requiresKey) {
+    web.send(400, "text/plain", "Choose an MJWSD06MMC thermometer to save a bind key.");
+    return;
+  }
+  if (requiresKey && !canKeepKey && !newKey) {
+    web.send(400, "text/plain", "Enter the 32-character Xiaomi BLE bind key for this thermometer.");
+    return;
+  }
+  if (!validKey) {
+    mbedtls_platform_zeroize(key, sizeof(key));
+    web.send(400, "text/plain", "Use exactly 32 hexadecimal characters for the Xiaomi BLE bind key.");
+    return;
+  }
+  const String modeText = web.arg("bleMode");
+  const auto mode = modeText == "direct" ? gh::RelayBleGattMode::Direct :
+                    modeText == "broadcast" ? gh::RelayBleGattMode::Broadcast : gh::RelayBleGattMode::Keep;
+  String tokenText = web.arg("bleToken");
+  const bool newToken = tokenText.length() != 0;
+  uint8_t token[gh::XiaomiDeviceTokenBytes]{};
+  const bool validToken = !newToken || parseBleSecret(tokenText, token);
+  if (newToken) mbedtls_platform_zeroize(tokenText.begin(), tokenText.length());
+  const bool directRequested = newToken || mode == gh::RelayBleGattMode::Direct;
+  if ((!modeText.isEmpty() && mode == gh::RelayBleGattMode::Keep) || !validToken || (directRequested && !requiresKey)) {
+    mbedtls_platform_zeroize(key, sizeof(key));
+    mbedtls_platform_zeroize(token, sizeof(token));
+    web.send(400, "text/plain", "For direct readings, choose an MJWSD06MMC and use its 24-character hexadecimal Xiaomi device token.");
+    return;
+  }
+  const auto saved = gh::saveRelayBleSelection(address, newKey ? key : nullptr, newToken ? token : nullptr, mode);
+  mbedtls_platform_zeroize(key, sizeof(key));
+  mbedtls_platform_zeroize(token, sizeof(token));
+  if (saved == gh::RelayBleSaveResult::TokenRequired) {
+    web.send(400, "text/plain", "Enter the Xiaomi device token to use direct readings for this thermometer.");
+    return;
+  }
+  if (saved == gh::RelayBleSaveResult::KeyStoreFull) {
+    web.send(409, "text/plain", "The C6L already has eight saved thermometer bind keys.");
+    return;
+  }
+  if (saved != gh::RelayBleSaveResult::Saved) {
+    web.send(503, "text/plain", "Could not save the Bluetooth thermometer. Try again.");
+    return;
+  }
+  web.sendHeader("Location", "/settings");
+  web.send(303);
+}
+#endif
 
 void saveRelayWifi() {
   if (!authorizeWifiChange()) return;
@@ -268,6 +566,9 @@ void maintainWifi(void*) {
     }
     const bool requested = wifiRequested.load();
     if (requested && !wifiEnabled.load()) {
+#ifdef GREENHOUSE_UNIT_C6L
+      lastWebActivityAt = millis();
+#endif
       WiFi.persistent(false);
       WiFi.mode(WIFI_STA);
       WiFi.setSleep(true);
@@ -333,6 +634,9 @@ void maintainWifi(void*) {
         web.handleClient();
         gh::finishFirmwareUpdateRequest();
       }
+#ifdef GREENHOUSE_UNIT_C6L
+      serviceWifiIdleTimeout();
+#endif
     }
     vTaskDelay(pdMS_TO_TICKS(20));
   }
@@ -370,11 +674,17 @@ void gh::beginRelayMaintenance() {
   char nonce[25];
   for (size_t i = 0; i < 12; ++i) snprintf(nonce + i * 2, 3, "%02x", static_cast<unsigned>(esp_random() & 0xff));
   csrf = nonce;
+#ifdef GREENHOUSE_UNIT_C6L
+  web.addMiddleware(trackMaintenanceRequest);
+#endif
   web.on("/", HTTP_GET, [] {
     if (viaSetupWifi()) gh::redirectToSetup(web, gh::SetupSettingsUrl);
     else showDashboard();
   });
   web.on("/settings", HTTP_GET, showWifiSettings);
+#ifdef GREENHOUSE_UNIT_C6L
+  web.on("/settings/bluetooth", HTTP_POST, saveBluetoothThermometer);
+#endif
   web.on("/settings/wifi", HTTP_POST, saveRelayWifi);
   web.on("/api/wifi/scan", HTTP_POST, [] { if (authorizeWifiChange()) gh::startWifiScan(web); });
   web.on("/api/wifi/scan", HTTP_GET, [] { gh::sendWifiScan(web); });

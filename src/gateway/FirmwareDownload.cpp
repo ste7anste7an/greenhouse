@@ -438,7 +438,13 @@ void showPage(WebServer& web, const String& csrf) {
 #endif
   page.sendContent_P(PSTR(
       "<main><h1>Online firmware update</h1><section>"
-      "<p id='version' class='muted'></p>"
+      "<p id='version' class='muted'></p>"));
+#ifdef GREENHOUSE_UNIT_C6L
+  if (gh::firmwareUploadOnLan(web)) {
+    page.sendContent_P(PSTR("<p><a href='/firmware'>Upload a local firmware file</a></p>"));
+  }
+#endif
+  page.sendContent_P(PSTR(
       "<p><a href='" GREENHOUSE_DOWNLOAD_SOURCE "index.html' target='_blank' rel='noopener'>"
       "List available firmware</a></p><p id='status' role='status'>"));
   const char* message = statusText.load();

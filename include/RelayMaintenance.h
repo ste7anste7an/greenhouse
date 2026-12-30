@@ -38,6 +38,18 @@ void requestRelayOtaPassword();
 void serviceRelayMaintenance();
 void updateRelayMaintenance(const RelayMaintenanceStatus& status);
 RelayMaintenanceWifi relayMaintenanceWifi();
+#ifdef GREENHOUSE_UNIT_C6L
+constexpr size_t RelayBleBindKeyCapacity = 8;
+enum class RelayBleSaveResult : uint8_t { Saved, KeyStoreFull, TokenRequired, Failed };
+enum class RelayBleGattMode : uint8_t { Keep, Direct, Broadcast };
+void relayBleSelection(uint8_t (&address)[6]);
+bool relayBleHasBindKey(const uint8_t* address);
+bool relayBleHasDeviceToken(const uint8_t* address);
+void relayBleSavedAddresses(uint8_t (&addresses)[RelayBleBindKeyCapacity][6]);
+RelayBleSaveResult saveRelayBleSelection(const uint8_t (&address)[6], const uint8_t* bindKey = nullptr,
+                                        const uint8_t* deviceToken = nullptr,
+                                        RelayBleGattMode mode = RelayBleGattMode::Keep);
+#endif
 #ifdef GREENHOUSE_T190_RELAY
 bool relayWifiDiagnosticsVisible();
 #endif

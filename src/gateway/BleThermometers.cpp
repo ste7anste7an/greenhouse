@@ -3,6 +3,12 @@
 #include "BleThermometers.h"
 
 #include <atomic>
+#ifdef GREENHOUSE_UNIT_C6L
+#include "UnitC6lBleGatt.h"
+#include <cmath>
+#include <mbedtls/ccm.h>
+#include <mbedtls/platform_util.h>
+#endif
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
 #include <NimBLEDevice.h>
 #else
@@ -23,6 +29,13 @@ namespace {
 
 constexpr uint16_t XiaomiService = 0xfe95;
 constexpr uint16_t MjHtV1Model = 0x01aa;
+#ifdef GREENHOUSE_UNIT_C6L
+constexpr uint16_t Mjwsd06mmcModel = 0x55b5;
+constexpr uint16_t Mjwsd06mmcAlternateModel = 0x5bea;
+uint8_t followedBindKey[16]{};
+bool hasFollowedBindKey = false;
+uint32_t bindKeyGeneration = 0;
+#endif
 gh::BleThermometer discovered[gh::BleDiscoveryCapacity];
 uint8_t followedAddress[6]{};
 portMUX_TYPE discoveryLock = portMUX_INITIALIZER_UNLOCKED;
@@ -47,22 +60,8 @@ void setHumidity(gh::BleThermometer& sample, uint32_t value) {
   }
 }
 
-bool readXiaomi(const uint8_t* data, size_t size, gh::BleThermometer& sample) {
-  if (size < 5 || littleEndian16(data + 2) != MjHtV1Model) {
-    return false;
-  }
-  const uint16_t flags = littleEndian16(data);
-  sample.detected = true;
-  sample.encrypted = flags & 0x08;
-  if (sample.encrypted || !(flags & 0x40)) {
-    return true;
-  }
-
-  const size_t offset = 5 + ((flags & 0x10) ? 6 : 0) + ((flags & 0x20) ? 1 : 0);
-  if (offset > size) {
-    return false;
-  }
-  for (size_t cursor = offset; cursor < size;) {
+bool readXiaomiObjects(const uint8_t* data, size_t size, gh::BleThermometer& sample) {
+  for (size_t cursor = 0; cursor < size;) {
     if (size - cursor < 3) {
       return false;
     }
@@ -83,13 +82,103 @@ bool readXiaomi(const uint8_t* data, size_t size, gh::BleThermometer& sample) {
     } else if (type == 0x100a && length == 1 && value[0] <= 100) {
       sample.batteryPercent = value[0];
     }
+#ifdef GREENHOUSE_UNIT_C6L
+    if (sample.mjwsd06mmc) {
+      if (type == 0x4801 && length == 4) {
+        // This MiBeacon object contains an IEEE 754 little-endian float in °C.
+        const uint32_t bits = littleEndian16(value) | (static_cast<uint32_t>(littleEndian16(value + 2)) << 16);
+        float celsius;
+        static_assert(sizeof(celsius) == sizeof(bits));
+        memcpy(&celsius, &bits, sizeof(celsius));
+        if (celsius >= -55.0f && celsius <= 125.0f) {
+          setTemperature(sample, std::lround(celsius * 100.0f));
+        }
+      } else if (type == 0x4802 && length == 1) {
+        setHumidity(sample, value[0] * 100UL);
+      } else if ((type == 0x4803 || type == 0x4c03) && length == 1 && value[0] <= 100) {
+        sample.batteryPercent = value[0];
+      }
+    }
+#endif
     cursor += length;
   }
   return true;
 }
 
-void rememberAdvertisement(const gh::BleThermometer& observation) {
+#ifdef GREENHOUSE_UNIT_C6L
+bool readEncryptedXiaomi(const uint8_t* data, size_t size, size_t offset,
+                         const uint8_t* key, gh::BleThermometer& sample) {
+  constexpr size_t CounterBytes = 3;
+  constexpr size_t TagBytes = 4;
+  constexpr uint8_t Aad = 0x11;
+  uint8_t objects[31];
+  if (size - offset <= CounterBytes + TagBytes) return false;
+  const size_t objectSize = size - offset - CounterBytes - TagBytes;
+  if (objectSize > sizeof(objects)) return false;
+
+  const uint8_t* counter = data + offset + objectSize;
+  // MiBeacon v5 uses the advertiser MAC in wire order, model, and frame counter.
+  uint8_t nonce[12];
+  for (size_t i = 0; i < sizeof(sample.address); ++i) {
+    nonce[i] = sample.address[sizeof(sample.address) - 1 - i];
+  }
+  memcpy(nonce + 6, data + 2, 3);
+  memcpy(nonce + 9, counter, CounterBytes);
+
+  mbedtls_ccm_context context;
+  mbedtls_ccm_init(&context);
+  const int setup = mbedtls_ccm_setkey(&context, MBEDTLS_CIPHER_ID_AES, key, 128);
+  const bool authenticated = setup == 0 &&
+      mbedtls_ccm_auth_decrypt(&context, objectSize, nonce, sizeof(nonce), &Aad, sizeof(Aad),
+                               data + offset, objects, counter + CounterBytes, TagBytes) == 0;
+  mbedtls_ccm_free(&context);
+  if (!authenticated) return false;
+  sample.bindKeyAccepted = true;
+  return readXiaomiObjects(objects, objectSize, sample);
+}
+#endif
+
+bool readXiaomi(const uint8_t* data, size_t size, gh::BleThermometer& sample, const uint8_t* bindKey) {
+  if (size < 5) return false;
+  const uint16_t model = littleEndian16(data + 2);
+  const uint16_t flags = littleEndian16(data);
+#ifdef GREENHOUSE_UNIT_C6L
+  sample.mjwsd06mmc = model == Mjwsd06mmcModel || model == Mjwsd06mmcAlternateModel;
+  if (!sample.mjwsd06mmc && (model != MjHtV1Model || bindKey)) return false;
+  // Presence-only beacons for this model can omit the encryption flag.
+  sample.encrypted = sample.mjwsd06mmc || (flags & 0x08);
+#else
+  (void)bindKey;
+  if (model != MjHtV1Model) return false;
+  sample.encrypted = flags & 0x08;
+#endif
+  sample.detected = true;
+  if (!(flags & 0x40)) return true;
+
+  const size_t offset = 5 + ((flags & 0x10) ? 6 : 0) + ((flags & 0x20) ? 1 : 0);
+  if (offset > size) return false;
+  if (sample.encrypted) {
+#ifdef GREENHOUSE_UNIT_C6L
+    if (sample.mjwsd06mmc && bindKey && (flags & 0x08) && (flags >> 12) == 5) {
+      gh::BleThermometer decoded = sample;
+      if (readEncryptedXiaomi(data, size, offset, bindKey, decoded)) sample = decoded;
+    }
+#endif
+    return true;
+  }
+  return readXiaomiObjects(data + offset, size - offset, sample);
+}
+
+void rememberAdvertisement(const gh::BleThermometer& observation, uint32_t generation = 0) {
   portENTER_CRITICAL(&discoveryLock);
+#ifdef GREENHOUSE_UNIT_C6L
+  if (generation != bindKeyGeneration) {
+    portEXIT_CRITICAL(&discoveryLock);
+    return;
+  }
+#else
+  (void)generation;
+#endif
   gh::BleThermometer* slot = nullptr;
   for (auto& device : discovered) {
     if (memcmp(device.address, observation.address, sizeof(device.address)) == 0) {
@@ -109,11 +198,20 @@ void rememberAdvertisement(const gh::BleThermometer& observation) {
     slot->seenAt = observation.seenAt;
     slot->rssi = observation.rssi;
     slot->encrypted = observation.encrypted;
-    if (observation.temperature != gh::InvalidTemperature) {
+    bool useReading = true;
+#ifdef GREENHOUSE_UNIT_C6L
+    slot->mjwsd06mmc = observation.mjwsd06mmc;
+    slot->bindKeyAccepted |= observation.bindKeyAccepted;
+    // Prefer a recent direct sample over a measurement repeated in advertising.
+    useReading = observation.directAt || !slot->directAt ||
+                 static_cast<int32_t>(observation.seenAt - slot->directAt) >= 12000;
+    if (observation.directAt) slot->directAt = observation.directAt;
+#endif
+    if (useReading && observation.temperature != gh::InvalidTemperature) {
       slot->temperature = observation.temperature;
       slot->temperatureAt = observation.seenAt;
     }
-    if (observation.humidity != gh::InvalidHumidity) {
+    if (useReading && observation.humidity != gh::InvalidHumidity) {
       slot->humidity = observation.humidity;
       slot->humidityAt = observation.seenAt;
     }
@@ -130,7 +228,6 @@ class RelayBleCallbacks final : public NimBLEScanCallbacks {
   void onResult(const NimBLEAdvertisedDevice* device) override {
     const auto& payload = device->getPayload();
     gh::BleThermometer observation;
-    if (!gh::readBleAdvertisement(payload.data(), payload.size(), observation)) return;
     const auto address = device->getAddress();
     const auto* native = address.getBase()->val;
 #else
@@ -145,10 +242,26 @@ class RelayBleCallbacks final : public NimBLEAdvertisedDeviceCallbacks {
     for (size_t i = 0; i < sizeof(observation.address); ++i) {
       observation.address[i] = native[sizeof(observation.address) - 1 - i];
     }
+#ifdef GREENHOUSE_UNIT_C6L
+    uint8_t bindKey[sizeof(followedBindKey)];
+    portENTER_CRITICAL(&discoveryLock);
+    const uint32_t generation = bindKeyGeneration;
+    const bool hasKey = hasFollowedBindKey && memcmp(followedAddress, observation.address, sizeof(followedAddress)) == 0;
+    if (hasKey) memcpy(bindKey, followedBindKey, sizeof(bindKey));
+    portEXIT_CRITICAL(&discoveryLock);
+    if (device->isConnectable()) gh::offerC6lBleGatt(observation.address, address, generation);
+    const bool decoded = gh::readBleAdvertisement(payload.data(), payload.size(), observation, hasKey ? bindKey : nullptr);
+    if (hasKey) mbedtls_platform_zeroize(bindKey, sizeof(bindKey));
+    if (!decoded) return;
+#endif
     observation.seenAt = millis();
     const int rssi = device->getRSSI();
     observation.rssi = gh::validRssi(rssi) ? rssi : gh::UnknownRssi;
+#ifdef GREENHOUSE_UNIT_C6L
+    rememberAdvertisement(observation, generation);
+#else
     rememberAdvertisement(observation);
+#endif
   }
 };
 
@@ -196,7 +309,8 @@ bool startBleHost() {
 
 }  // namespace
 
-bool gh::readBleAdvertisement(const uint8_t* data, size_t size, BleThermometer& observation) {
+bool gh::readBleAdvertisement(const uint8_t* data, size_t size, BleThermometer& observation,
+                              const uint8_t* bindKey) {
   for (size_t cursor = 0; cursor < size;) {
     const uint8_t length = data[cursor++];
     if (!length || length > size - cursor) {
@@ -205,7 +319,8 @@ bool gh::readBleAdvertisement(const uint8_t* data, size_t size, BleThermometer& 
     if (data[cursor] == 0x16 && length >= 3) {
       const uint16_t service = littleEndian16(data + cursor + 1);
       BleThermometer sample;
-      if (service == XiaomiService && readXiaomi(data + cursor + 3, length - 3, sample)) {
+      memcpy(sample.address, observation.address, sizeof(sample.address));
+      if (service == XiaomiService && readXiaomi(data + cursor + 3, length - 3, sample, bindKey)) {
         observation = sample;
         return true;
       }
@@ -267,8 +382,42 @@ gh::BleScanState gh::bleScanState() {
   return scanState.load();
 }
 
-void gh::followBleThermometer(const uint8_t* address) {
+#ifdef GREENHOUSE_UNIT_C6L
+void gh::resumeC6lBleScan() {
+  auto* scan = NimBLEDevice::getScan();
+  if (!scan->isScanning()) scanState = scan->start(0) ? BleScanState::Scanning : BleScanState::Failed;
+}
+
+void gh::recordC6lBleGattReading(BleThermometer& observation, uint32_t generation) {
+  observation.detected = true;
+  observation.encrypted = true;
+  observation.mjwsd06mmc = true;
+  observation.seenAt = observation.directAt = millis();
+  rememberAdvertisement(observation, generation);
+}
+#endif
+
+void gh::followBleThermometer(const uint8_t* address, const uint8_t* bindKey) {
   portENTER_CRITICAL(&discoveryLock);
+#ifdef GREENHOUSE_UNIT_C6L
+  // Invalidate cached readings when departing or configuring a keyed sensor.
+  for (auto& device : discovered) {
+    if (!device.mjwsd06mmc ||
+        (memcmp(device.address, followedAddress, sizeof(followedAddress)) != 0 &&
+         memcmp(device.address, address, sizeof(followedAddress)) != 0)) continue;
+    device.bindKeyAccepted = false;
+    device.directAt = 0;
+    device.temperature = InvalidTemperature;
+    device.humidity = InvalidHumidity;
+    device.batteryPercent = UnknownBatteryPercent;
+  }
+  if (bindKey) memcpy(followedBindKey, bindKey, sizeof(followedBindKey));
+  else mbedtls_platform_zeroize(followedBindKey, sizeof(followedBindKey));
+  hasFollowedBindKey = bindKey != nullptr;
+  ++bindKeyGeneration;
+#else
+  (void)bindKey;
+#endif
   memcpy(followedAddress, address, sizeof(followedAddress));
   portEXIT_CRITICAL(&discoveryLock);
 }

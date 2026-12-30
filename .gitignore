@@ -7,6 +7,11 @@ include/WroverWifi.local.h
 include/Esp32Wifi.local.h
 firmware/wrover/private/
 firmware/esp32/private/
+firmware/c6l-relay/*.bin
+firmware/t190-gateway/*.bin
+firmware/t190-relay/*.bin
+firmware/ttgo-gateway/*.bin
+firmware/ttgo-relay/*.bin
 include/Esp32Tunnel.local.h
 deploy/tunnel/.env
 deploy/tunnel/*.tgz

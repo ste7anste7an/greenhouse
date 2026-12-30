@@ -23,12 +23,44 @@ receives a single greenhouse telemetry stream.
   flashes while joining and stays visible once connected or running the setup
   access point. Wi-Fi starts off on a normal power-up. BLE and LoRa
   continue during maintenance.
+- From v1.7, maintenance Wi-Fi turns off after 10 minutes without opening
+  a maintenance page or successfully submitting a form. This includes time
+  spent reconnecting or running the setup hotspot. An open tab's background
+  status refreshes leave the timer running. Firmware operations and active
+  Wi-Fi scans keep Wi-Fi enabled.
 - While an OTA update is running, the overview displays its progress in place
   of temperature and humidity. The readings return when the update ends.
 
-Open the displayed IP in a browser to select a thermometer, change Wi-Fi
-settings or use the heater controls. If the relay cannot join Wi-Fi, connect to
-its `Greenhouse-Relay-…` setup network with `admin123` and open
+Open the displayed IP in a browser to change Wi-Fi settings or use the heater
+controls. From v1.8, **Settings → Bluetooth thermometer** lists nearby
+compatible sensors with their Bluetooth address and signal strength. Choose a
+sensor and click **Save thermometer** to keep that choice across reboots. Use
+**Automatic** for a single compatible thermometer, or **Refresh Bluetooth list**
+to see newly detected sensors.
+
+From v1.9, the Xiaomi **MJWSD06MMC** (Smart Temperature and Humidity Monitor 3
+Mini) appears by model name in the list. Select its address and enter the
+sensor's 32-character **Xiaomi BLE bind key**. The C6L listens for authenticated
+temperature, humidity, and battery readings. Allow a few minutes for the first
+temperature broadcast.
+
+From v1.10, the C6L remembers up to eight bind keys by Bluetooth address in
+NVS. Leave the field blank when switching to a sensor with a saved key. Select
+**Automatic** or another thermometer to change the active sensor and keep the
+saved keys for later. Thermometers with saved keys stay selectable between
+broadcasts. The update imports the selection and key saved on v1.9.
+
+From v1.12, an MJWSD06MMC can also use an authenticated direct Bluetooth
+connection. Enter its 24-character Xiaomi **TOKEN** and save. For the first
+connection, close the thermometer's live view in Xiaomi Home and tap the
+thermometer's button briefly. The Direct Bluetooth status appears in Settings.
+The relay listens for broadcasts while the thermometer is unavailable for a
+direct connection. Choose **Use broadcasts** to release the direct connection
+and keep the saved token for later.
+
+The same form works through the remote relay
+when the VPS forwards `/settings/bluetooth`. If the relay cannot join Wi-Fi,
+connect to its `Greenhouse-Relay-…` setup network with `admin123` and open
 `http://192.168.4.1/`. The setup network name is also printed over USB.
 
 ## Build and installation
@@ -49,6 +81,11 @@ write the combined `firmware.factory.bin` at offset `0x0`.
 USB serial runs at 115200 baud. `BLE LIST` shows nearby thermometers and
 `BLE SELECT AA:BB:CC:DD:EE:FF` saves a selection. The relay can automatically
 follow a single compatible sensor. `LORA CHECK` reinitializes the SX1262.
+From C6L v1.6, `STATUS` prints the ESP32 reset reason, uptime, current free
+heap, and minimum free heap since boot. A missed acknowledgement shows a LoRa
+failure and the relay keeps sending on schedule. The firmware resets the radio
+when the driver reports an error, and the build bounds the RadioLib BUSY waits
+during transmission startup and calibration.
 
 The optional external KaKu 433 MHz transmitter uses **Grove GPIO5** for DATA
 and a common ground. The settings and last commanded heater states are stored
@@ -57,8 +94,10 @@ switches do not send confirmation.
 
 ## Updates and remote maintenance
 
-The 4 MB partition layout includes two OTA slots of 1,984 KiB each. Use the
-local firmware update page to upload this project's `firmware.bin`. Online
+The 4 MB partition layout includes two OTA slots of 1,984 KiB each. On the
+C6L's LAN address, open **Upload local firmware** from the dashboard or
+Settings. Sign in as `admin` with the shared firmware password and select a
+C6L app image from [the local firmware folder](../../firmware/c6l-relay/). Online
 updates use the protected catalog at
 `https://firmware.ste7an.nl/greenhouse/c6l-relay/` with target
 `m5stack-unit-c6l-ble-relay`. Publish C6L releases there to use that catalog.

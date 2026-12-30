@@ -5,6 +5,7 @@
 #include <WebServer.h>
 
 namespace gh {
+bool firmwareUploadOnLan(WebServer& web);
 void registerFirmwareUpdate(WebServer& web, Preferences& settings, bool settingsReady);
 bool handleFirmwareUpdateCommand(const char* command);
 void finishFirmwareUpdateRequest();
@@ -24,6 +25,7 @@ struct FirmwareDownloadProgress {
 FirmwareDownloadProgress firmwareDownloadProgress();
 #ifdef GREENHOUSE_UNIT_C6L
 FirmwareDownloadProgress firmwareUpdateProgress();
+bool firmwareOperationBusy();
 #endif
 void registerFirmwareDownload(WebServer& web, const String& csrf);
 #endif

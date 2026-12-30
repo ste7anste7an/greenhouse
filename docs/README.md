@@ -1,5 +1,8 @@
 # Greenhouse documentation
 
+Start with the [Greenhouse handover](greenhouse-handover.md) for running versions,
+deployment paths, and outstanding checks.
+
 ## LoRa gateway installation
 
 1. [Greenhouse installation (PNG)](installation/01-greenhouse-installation.png)

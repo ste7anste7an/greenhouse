@@ -24,7 +24,7 @@ RELAY_GET_PATHS = {
 }
 RELAY_POST_PATHS = {
     "/firmware/online", "/wifi/off", "/settings/wifi", "/api/wifi/scan",
-    "/heater/config", "/heater/send",
+    "/settings/bluetooth", "/heater/config", "/heater/send",
 }
 MAX_REQUEST = 4096
 MAX_RESPONSE = 256 * 1024
