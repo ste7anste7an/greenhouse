@@ -14,6 +14,7 @@ static constexpr char Esp32WifiPassword[] = "";
 #include "RemoteTunnel.h"
 #include "SetupWifi.h"
 #include "WifiSelector.h"
+#include "WebLogin.h"
 #if defined(GREENHOUSE_UNIT_C6L)
 #include "UnitC6lBleGatt.h"
 #include "UnitC6lRelayDisplay.h"
@@ -56,7 +57,7 @@ std::atomic<bool> wifiRequested{false};
 std::atomic<bool> wifiEnabled{false};
 std::atomic<bool> webStopPending{false};
 std::atomic<uint32_t> webStopAt{0};
-WebServer web(80);
+gh::GatewayWebServer web(80);
 DNSServer setupDns;
 RelayWifiConfig wifiConfig{};
 char setupName[25]{};
@@ -345,10 +346,8 @@ void showWifiSettings() {
 }
 
 bool authorizeWifiChange() {
-  web.sendHeader("Cache-Control", "no-store");
-  if (web.arg("csrf") == csrf) return true;
-  web.send(403, "text/plain", "Open Wi-Fi settings again and retry.");
-  return false;
+  const String& path = web.uri();
+  return gh::authorizeGatewayWeb(web, &csrf, path == "/settings/wifi" || path == "/api/wifi/scan");
 }
 
 #ifdef GREENHOUSE_UNIT_C6L
@@ -511,7 +510,8 @@ void saveRelayWifi() {
 
 void startSetupWifi() {
   if (setupRunning.load()) return;
-  if (WiFi.softAP(setupName, gh::DefaultSetupWifiPassword)) {
+  const char* password = gh::gatewaySetupPassword();
+  if (*password && WiFi.softAP(setupName, password)) {
     setupDns.setTTL(0);
     setupDns.start(53, "*", WiFi.softAPIP());
     setupRunning = true;
@@ -526,7 +526,8 @@ void stopSetupWifi() {
 }
 
 void turnWifiOff() {
-  if (web.arg("csrf") != csrf || !gh::firmwareUpdatePasswordMatches(web.arg("ota"))) {
+  if (!gh::authorizeGatewayWeb(web, &csrf)) return;
+  if (!gh::firmwareUpdatePasswordMatches(web.arg("ota"))) {
     web.send(403, "text/plain", "Check the relay OTA password and reopen the dashboard.");
     return;
   }
@@ -571,6 +572,7 @@ void maintainWifi(void*) {
 #endif
       WiFi.persistent(false);
       WiFi.mode(WIFI_STA);
+      if (WiFi.getMode() != WIFI_OFF) gh::beginGatewaySetupPassword(otaSettings, wifiSettingsReady);
       WiFi.setSleep(true);
       WiFi.setAutoReconnect(false);
       wifiEnabled = true;
@@ -679,15 +681,15 @@ void gh::beginRelayMaintenance() {
 #endif
   web.on("/", HTTP_GET, [] {
     if (viaSetupWifi()) gh::redirectToSetup(web, gh::SetupSettingsUrl);
-    else showDashboard();
+    else if (gh::authorizeGatewayWeb(web)) showDashboard();
   });
-  web.on("/settings", HTTP_GET, showWifiSettings);
+  web.on("/settings", HTTP_GET, [] { if (gh::authorizeGatewayWeb(web, nullptr, true)) showWifiSettings(); });
 #ifdef GREENHOUSE_UNIT_C6L
   web.on("/settings/bluetooth", HTTP_POST, saveBluetoothThermometer);
 #endif
   web.on("/settings/wifi", HTTP_POST, saveRelayWifi);
   web.on("/api/wifi/scan", HTTP_POST, [] { if (authorizeWifiChange()) gh::startWifiScan(web); });
-  web.on("/api/wifi/scan", HTTP_GET, [] { gh::sendWifiScan(web); });
+  web.on("/api/wifi/scan", HTTP_GET, [] { if (gh::authorizeGatewayWeb(web, nullptr, true)) gh::sendWifiScan(web); });
   web.onNotFound([] {
     if (viaSetupWifi() && (web.method() == HTTP_GET || web.method() == HTTP_HEAD)) {
       gh::redirectToSetup(web, gh::SetupSettingsUrl);
@@ -695,7 +697,7 @@ void gh::beginRelayMaintenance() {
       web.send(404, "text/plain", "Page not found.");
     }
   });
-  web.on("/api/status", HTTP_GET, sendStatus);
+  web.on("/api/status", HTTP_GET, [] { if (gh::authorizeGatewayWeb(web)) sendStatus(); });
   web.on("/wifi/off", HTTP_POST, turnWifiOff);
   gh::registerRelayHeaters(web, csrf, viaSetupWifi);
   registerFirmwareUpdate(web, otaSettings, wifiSettingsReady);

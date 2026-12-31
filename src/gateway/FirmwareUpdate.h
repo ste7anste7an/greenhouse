@@ -14,6 +14,7 @@ void confirmFirmwareBoot(bool storageReady);
 bool claimFirmwareWriter();
 void releaseFirmwareWriter();
 bool firmwareUpdatePasswordMatches(const String& password);
+bool authorizeGatewayWeb(WebServer& web, const String* csrf = nullptr, bool allowSetup = false);
 bool stageFirmwareUpdatePassword(uint32_t address, const char* password);
 void discardStagedFirmwareUpdatePassword();
 enum class FirmwareDownloadPhase : uint8_t { Idle, Queued, Catalog, Downloading, Verifying, Restarting, Failed };

@@ -183,14 +183,15 @@ bool History::clear() {
   return true;
 }
 
-bool History::visit(const std::function<bool(const Reading&)>& visitor) const {
+bool History::visit(const std::function<bool(const Reading&)>& visitor, size_t limit) const {
 #ifdef GREENHOUSE_BLE_SENSOR
   if (!ready_) {
     return true;
   }
 #endif
+  const size_t skip = count_ - std::min(count_, limit);
   if (readings_) {
-    for (size_t index = 0; index < count_; ++index) {
+    for (size_t index = skip; index < count_; ++index) {
       if (!visitor(readings_[(first_ + index) % Capacity])) {
         break;
       }
@@ -201,6 +202,8 @@ bool History::visit(const std::function<bool(const Reading&)>& visitor) const {
   // Stream the same most recent records directly from flash on the BLE
   // build so the TLS client can use the internal RAM needed by the cache.
   const size_t olderCount = count_ - activeRecords_;
+  const size_t skipOlder = std::min(skip, olderCount);
+  const size_t skipActive = skip - skipOlder;
   bool keepReading = true;
   const auto visitFile = [&](const char* path, size_t skip, size_t count) {
     if (!count || !keepReading) {
@@ -219,8 +222,8 @@ bool History::visit(const std::function<bool(const Reading&)>& visitor) const {
     }
     return true;
   };
-  return visitFile(Older, olderRecords_ - olderCount, olderCount) &&
-         visitFile(Active, 0, activeRecords_);
+  return visitFile(Older, olderRecords_ - olderCount + skipOlder, olderCount - skipOlder) &&
+         visitFile(Active, skipActive, activeRecords_ - skipActive);
 #else
   return true;
 #endif

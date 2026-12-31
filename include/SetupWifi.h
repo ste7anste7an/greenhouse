@@ -3,6 +3,7 @@
 #include <Arduino.h>
 
 class WebServer;
+class Preferences;
 
 namespace gh {
 
@@ -21,6 +22,9 @@ enum class SetupTarget { Proxy, Sensor };
 
 bool validSetupWifiPassword(const char* password);
 bool validSetupWifi(const SetupWifi& wifi);
+void beginGatewaySetupPassword(Preferences& settings, bool storageReady);
+const char* gatewaySetupPassword();
+void printGatewaySetupPassword();
 String setupNetworkName(const char* installationName, SetupTarget target);
 String setupWifiQr(const char* ssid, const char* password);
 String setupWifiQr(const SetupWifi& wifi, SetupTarget target);

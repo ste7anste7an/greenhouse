@@ -1,12 +1,40 @@
 #include "SetupWifi.h"
 
 #include <WebServer.h>
+#include <Preferences.h>
+#include <esp_random.h>
 
 namespace {
 
 constexpr char SetupPrefix[] = "Greenhouse-";
+constexpr char SetupPasswordKey[] = "setupApKey";
+char gatewayPassword[17]{};
 
 }  // namespace
+
+void gh::beginGatewaySetupPassword(Preferences& settings, bool storageReady) {
+  if (*gatewayPassword) return;
+  if (storageReady &&
+      settings.getString(SetupPasswordKey, gatewayPassword, sizeof(gatewayPassword)) == sizeof(gatewayPassword) &&
+      strlen(gatewayPassword) == sizeof(gatewayPassword) - 1 &&
+      strspn(gatewayPassword, "0123456789abcdef") == sizeof(gatewayPassword) - 1) return;
+  uint8_t bytes[8];
+  // Both callers start the Wi-Fi radio before generating the credential.
+  esp_fill_random(bytes, sizeof(bytes));
+  for (size_t i = 0; i < sizeof(bytes); ++i) {
+    snprintf(gatewayPassword + 2 * i, 3, "%02x", static_cast<unsigned>(bytes[i]));
+  }
+  if (storageReady && settings.putString(SetupPasswordKey, gatewayPassword) != sizeof(gatewayPassword) - 1) {
+    Serial.println("Could not save this device's setup Wi-Fi password.");
+  }
+}
+
+const char* gh::gatewaySetupPassword() { return gatewayPassword; }
+
+void gh::printGatewaySetupPassword() {
+  if (*gatewayPassword) Serial.printf("Setup Wi-Fi password: %s\r\n", gatewayPassword);
+  else Serial.println("Enable the gateway's Wi-Fi to initialise its setup password.");
+}
 
 bool gh::validSetupWifiPassword(const char* password) {
   const size_t length = strlen(password);

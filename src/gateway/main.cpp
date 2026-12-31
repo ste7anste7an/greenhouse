@@ -32,6 +32,7 @@
 #include "Greenhouse.h"
 #include "History.h"
 #ifdef GREENHOUSE_LORA_GATEWAY
+#include "GatewayLoopWatchdog.h"
 #include "LoraGateway.h"
 #ifdef GREENHOUSE_TTGO_LORA
 #include "TtgoLoraDisplay.h"
@@ -50,6 +51,8 @@
 #include "Pushover.h"
 #if !defined(GREENHOUSE_ZIGBEE_SENSOR) && !defined(GREENHOUSE_DISABLE_WEB_LOGIN)
 #define GREENHOUSE_WEB_LOGIN
+#endif
+#if defined(GREENHOUSE_WEB_LOGIN) || (defined(GREENHOUSE_LORA_GATEWAY) && defined(GREENHOUSE_FIRMWARE_PULL))
 #include "WebLogin.h"
 #endif
 #ifndef GREENHOUSE_WIFI_DEFAULT_CONFIG
@@ -85,6 +88,10 @@
 #endif
 
 namespace {
+
+#if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+gh::GatewayLoopWatchdog loopWatchdog;
+#endif
 
 #if defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
 constexpr uint32_t ConnectTimeout = gh::TtgoLoraWifiConnectTimeoutMs;
@@ -174,7 +181,11 @@ bool screenAwake = true;
 #elif defined(GREENHOUSE_PROXY_DISPLAY)
 auto& proxyDisplay = M5.Display;
 #endif
+#if defined(GREENHOUSE_LORA_GATEWAY) && defined(GREENHOUSE_FIRMWARE_PULL)
+gh::GatewayWebServer web(80);
+#else
 WebServer web(80);
+#endif
 DNSServer setupDns;
 History history;
 Pushover pushover;
@@ -387,7 +398,10 @@ void startAccessPoint() {
     return;
   }
 #endif
-#if defined(GREENHOUSE_FIXED_WIFI) || (defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY))
+#if defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
+  const char* key = gh::gatewaySetupPassword();
+  if (!*key) return;
+#elif defined(GREENHOUSE_FIXED_WIFI)
   const char* key = gh::DefaultSetupWifiPassword;
 #else
   const char* key = gh::validSetupWifi(setupWifi) ? setupWifi.key : gh::DefaultSetupWifiPassword;
@@ -774,7 +788,7 @@ void serviceLoraDisplay() {
   refreshedAt = now;
 
   if (apRunning && WiFi.status() != WL_CONNECTED) {
-    gh::showTtgoLoraSetupWifi(apName.c_str());
+    gh::showTtgoLoraSetupWifi(apName.c_str(), gh::gatewaySetupPassword());
     return;
   }
   const String ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String();
@@ -1185,7 +1199,11 @@ bool viaSetupWifi() {
 }
 
 bool authorize(bool post = false) {
-#ifdef GREENHOUSE_WEB_LOGIN
+#if defined(GREENHOUSE_LORA_GATEWAY) && defined(GREENHOUSE_FIRMWARE_PULL)
+  const String& path = web.uri();
+  const bool allowSetup = path == "/settings" || path == "/settings/wifi" || path == "/api/wifi/scan";
+  return gh::authorizeGatewayWeb(web, post ? &csrf : nullptr, allowSetup);
+#elif defined(GREENHOUSE_WEB_LOGIN)
   const char* password = webPassword.isEmpty() ? gh::DefaultSetupLogin : webPassword.c_str();
   return gh::authorizeWeb(web, Realm, password, post ? &csrf : nullptr);
 #else
@@ -2373,10 +2391,18 @@ void sendReadingStatus() {
   web.send(200, "application/json", status);
 }
 
-void sendHistory() {
+void sendHistory(size_t limit) {
   if (!authorize()) {
     return;
   }
+#if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+  // The local TCP hop also carries tunnel requests. Send fewer, larger writes
+  // and avoid delaying the HTTP chunk headers behind unacknowledged data.
+  constexpr size_t HistoryChunkSize = 3072;
+  web.client().setNoDelay(true);
+#else
+  constexpr size_t HistoryChunkSize = 640;
+#endif
   char status[ReadingStatusSize];
   formatReadingStatus(status, true);
   web.sendHeader("X-CSRF-Token", csrf);
@@ -2384,7 +2410,7 @@ void sendHistory() {
   web.send(200, "application/json", "");
   web.sendContent(status);
   String chunk;
-  chunk.reserve(768);
+  chunk.reserve(HistoryChunkSize + 128);
   bool first = true;
   const bool read = history.visit([&](const Reading& reading) {
     if (!web.client().connected()) {
@@ -2433,12 +2459,12 @@ void sendHistory() {
 #endif
     }
     chunk += row;
-    if (chunk.length() >= 640) {
+    if (chunk.length() >= HistoryChunkSize) {
       web.sendContent(chunk);
       chunk = "";
     }
     return true;
-  });
+  }, limit);
   if (!read) {
     Serial.println("Could not read saved history.");
     web.client().stop();
@@ -2529,7 +2555,10 @@ void startWeb() {
   web.on("/api/wifi/scan", HTTP_GET, [] { if (authorize()) gh::sendWifiScan(web); });
 #endif
   web.on("/api/status", HTTP_GET, sendReadingStatus);
-  web.on("/api/history", HTTP_GET, sendHistory);
+  web.on("/api/history", HTTP_GET, [] { sendHistory(SIZE_MAX); });
+#ifdef GREENHOUSE_LORA_GATEWAY
+  web.on("/api/history/recent", HTTP_GET, [] { sendHistory(25); });
+#endif
   web.on("/history/clear", HTTP_POST, clearHistory);
   web.on("/settings", HTTP_GET, [] {
     if (authorize()) {
@@ -2650,6 +2679,9 @@ void setup() {
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
   radioSettings.begin("Gateway", "ghsettings");
   settingsStorage = preferences.begin("greenhouse", false, "ghsettings");
+#if defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
+  if (WiFi.getMode() != WIFI_OFF) gh::beginGatewaySetupPassword(preferences, settingsStorage);
+#endif
 #ifdef GREENHOUSE_TOUCH_PROXY
   if (settingsStorage && !restoreFactorySettings(false)) {
     Serial.println("Could not finish a pending proxy settings reset");
@@ -2804,12 +2836,19 @@ void setup() {
 #ifdef GREENHOUSE_REMOTE_TUNNEL
   gh::startRemoteTunnel();
 #endif
+#if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+  // The house loop also handles HTTP requests and can serve full history.
+  loopWatchdog.begin(45000);
+#endif
 #ifdef GREENHOUSE_ZIGBEE_SENSOR
   Serial.println("Type ZIGBEE HELP for USB commands");
 #endif
 }
 
 void loop() {
+#if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+  loopWatchdog.heartbeat();
+#endif
 #ifdef GREENHOUSE_TOUCH_PROXY
   serviceFactoryReset();
 #endif

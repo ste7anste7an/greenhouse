@@ -1,4 +1,5 @@
 #include "RemoteTunnel.h"
+#include <WebServer.h>
 
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
 #define GREENHOUSE_TUNNEL_CONFIG "Esp32RelayTunnel.local.h"
@@ -268,6 +269,17 @@ bool gh::remoteTunnelConnected() {
   return !pauseRequested && connected.load() && !disconnected.load() && WiFi.status() == WL_CONNECTED;
 }
 
+bool gh::trustedRemoteTunnelRequest(WebServer& web) {
+  // Compare socket addresses, never HTTP headers supplied by the caller.
+#ifdef GREENHOUSE_UNIT_C6L
+  const IPAddress address(127, 0, 0, 1);
+#else
+  const auto address = WiFi.localIP();
+#endif
+  return remoteTunnelConnected() && web.client().localIP() == address &&
+         web.client().remoteIP() == address;
+}
+
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
 bool gh::pauseRelayTunnel() {
   pauseRequested = true;
@@ -309,6 +321,7 @@ void gh::startRemoteTunnel() {
 #else
 void gh::startRemoteTunnel() {}
 bool gh::remoteTunnelConnected() { return false; }
+bool gh::trustedRemoteTunnelRequest(WebServer&) { return false; }
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
 bool gh::pauseRelayTunnel() { return true; }
 void gh::resumeRelayTunnel() {}

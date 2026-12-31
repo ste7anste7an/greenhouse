@@ -56,6 +56,15 @@ R"HTML(
   </section>
   <section>
     <h2>History chart</h2>
+)HTML"
+#ifdef GREENHOUSE_LORA_GATEWAY
+R"HTML(    <div class="chart-controls">
+      <button id="load-all-history" type="button">Load all history</button>
+      <span id="history-load-status" class="muted" role="status">Loading recent readings…</span>
+    </div>
+)HTML"
+#endif
+R"HTML(
     <div class="chart-controls">
       <div>
         <label for="history-metric">Measurement</label>
@@ -161,6 +170,15 @@ R"HTML(      </tr></thead>
   let chartPlot = null;
   let drag = null;
   let loadedHistoryVersion = null;
+  const loadAllHistory = element('load-all-history');
+  const historyLoadStatus = element('history-load-status');
+  if (loadAllHistory) element('history-period').querySelector('[value="0"]').textContent = 'All loaded records';
+  const fullHistoryPath = '/api/history';
+  const initialHistoryPath = loadAllHistory ? '/api/history/recent' : fullHistoryPath;
+  let historyPath = initialHistoryPath;
+  let loadedHistoryPath = null;
+  let refreshTimer;
+  let refreshing = false;
 )HTML"
 #ifdef GREENHOUSE_LORA_GATEWAY
 R"HTML(
@@ -452,14 +470,18 @@ R"HTML(
   const historyVersion = data => data.historyVersion + ':' + data.clock;
 
   async function refresh() {
+    if (refreshing) return;
+    clearTimeout(refreshTimer);
+    refreshing = true;
+    const requestedHistoryPath = historyPath;
+    const loadHistory = loadedHistoryPath !== requestedHistoryPath;
     try {
-      const needsInitialHistory = loadedHistoryVersion === null;
-      let response = await requestReadings(needsInitialHistory ? '/api/history' : '/api/status');
+      let response = await requestReadings(loadHistory ? requestedHistoryPath : '/api/status');
       let data = response.data;
-      const historyChanged = historyVersion(data) !== loadedHistoryVersion;
+      const historyChanged = loadHistory || historyVersion(data) !== loadedHistoryVersion;
       if (historyChanged) {
-        if (!needsInitialHistory) {
-          response = await requestReadings('/api/history');
+        if (!loadHistory) {
+          response = await requestReadings(requestedHistoryPath);
           data = response.data;
         }
         const historyToken = response.headers.get('X-CSRF-Token');
@@ -467,6 +489,13 @@ R"HTML(
         element('clear-history-button').disabled = !historyToken;
         rows = data.rows.reverse().sort((a, b) => b[0] - a[0]);
         loadedHistoryVersion = historyVersion(data);
+        loadedHistoryPath = requestedHistoryPath;
+        if (loadAllHistory && historyPath === requestedHistoryPath) {
+          const full = loadedHistoryPath === fullHistoryPath;
+          loadAllHistory.hidden = full;
+          historyLoadStatus.textContent = full ? 'All history loaded (' + rows.length + ' records)'
+            : 'Showing ' + rows.length + ' recent records';
+        }
       }
       const intervalChanged = sampleInterval !== data.interval;
       sampleInterval = data.interval;
@@ -508,6 +537,7 @@ R"HTML(
           + (data.lqi >= 0 ? ' · Zigbee LQI ' + data.lqi : '');
       }
       element('battery').textContent = formatBattery(data.batteryMv, data.batteryPercent);
+      if (showBleSignal) element('battery').parentElement.hidden = element('battery').textContent === '—';
       const status = [data.sensor];
       if (data.alarm) status.push(data.alarm);
       if (!data.storage) status.push('History storage unavailable');
@@ -516,12 +546,27 @@ R"HTML(
       const rollingTimeRange = !zoomedRange && Number(element('history-period').value) > 0;
       if (historyChanged || intervalChanged || rollingTimeRange) renderHistory();
     } catch (error) {
-      element('status').textContent = 'Could not load readings. Retrying…';
+      if (loadAllHistory && loadHistory && requestedHistoryPath === fullHistoryPath) {
+        historyPath = initialHistoryPath;
+        loadAllHistory.disabled = false;
+        historyLoadStatus.textContent = 'Could not load all history. Try again.';
+      } else {
+        element('status').textContent = 'Could not load readings. Retrying…';
+      }
     } finally {
-      setTimeout(refresh, 2000);
+      refreshing = false;
+      refreshTimer = setTimeout(refresh, historyPath !== requestedHistoryPath ? 0 : 2000);
     }
   }
 
+  if (loadAllHistory) {
+    loadAllHistory.onclick = () => {
+      loadAllHistory.disabled = true;
+      historyLoadStatus.textContent = 'Loading all history…';
+      historyPath = fullHistoryPath;
+      refresh();
+    };
+  }
   element('newer').onclick = () => { currentPage--; showTable(); };
   element('older').onclick = () => { currentPage++; showTable(); };
   element('clear-history').onsubmit = () => window.confirm('Permanently clear all saved readings?');
@@ -716,13 +761,11 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
   }
   page += F("</p><form method=\"post\" action=\"/settings/pushover\">");
   page += field;
-  page += F("<label for=\"token\">Application API token</label><input id=\"token\" name=\"token\" "
-            "type=\"password\" maxlength=\"30\" autocomplete=\"new-password\" value=\"");
-  page += escapeHtml(pushToken);
-  page += F("\"><label for=\"user\">User or group key</label><input id=\"user\" name=\"user\" "
-            "type=\"password\" maxlength=\"30\" autocomplete=\"new-password\" value=\"");
-  page += escapeHtml(pushUser);
-  page += F("\"><label><input type=\"checkbox\" id=\"show-push\"> Show saved Pushover keys</label>"
+  page += F("<p class=\"muted\">Leave a field blank to keep its saved key.</p>"
+            "<label for=\"token\">Application API token</label><input id=\"token\" name=\"token\" "
+            "type=\"password\" maxlength=\"30\" autocomplete=\"new-password\">"
+            "<label for=\"user\">User or group key</label><input id=\"user\" name=\"user\" "
+            "type=\"password\" maxlength=\"30\" autocomplete=\"new-password\">"
             "<label><input type=\"checkbox\" name=\"clear\"> Clear both saved keys</label>"
             "<label><input type=\"checkbox\" name=\"offlineAlert\"");
   if (offlineAlert) {
@@ -737,7 +780,7 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
   page += F("<button>Send test notification</button></form><p role=\"status\">");
   page += escapeHtml(pushStatus);
   page += F("</p><p><a href=\"/settings\">Refresh notification status</a></p></section>");
-#ifndef GREENHOUSE_DISABLE_WEB_LOGIN
+#if !defined(GREENHOUSE_DISABLE_WEB_LOGIN) && !(defined(GREENHOUSE_LORA_GATEWAY) && defined(GREENHOUSE_FIRMWARE_PULL))
   if (!useZigbee) {
     page += F("<section><h2>Login</h2><p>Use 8 to 64 printable characters. Enter <code>admin</code> "
               "to restore the default web password.</p>");
@@ -747,9 +790,6 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
 #endif
   page += F("</main>"
             "<script>"
-            "document.getElementById('show-push').onchange = e => {"
-            "  for (const id of ['token', 'user']) document.getElementById(id).type = e.target.checked ? 'text' : 'password';"
-            "};"
             "document.getElementById('generate-radio')?.addEventListener('click', () => {"
             "  const field = document.getElementById('radioPassword');"
             "  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';"

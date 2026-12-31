@@ -60,7 +60,8 @@ and keep the saved token for later.
 
 The same form works through the remote relay
 when the VPS forwards `/settings/bluetooth`. If the relay cannot join Wi-Fi,
-connect to its `Greenhouse-Relay-…` setup network with `admin123` and open
+connect to its `Greenhouse-Relay-…` setup network with the key shown on the
+Wi-Fi screen and open
 `http://192.168.4.1/`. The setup network name is also printed over USB.
 
 ## Build and installation

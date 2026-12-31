@@ -1,5 +1,7 @@
 #include "FirmwareUpdate.h"
 #include "RelayMaintenance.h"
+#include "RemoteTunnel.h"
+#include "SetupWifi.h"
 
 #ifdef GREENHOUSE_LILYGO_OTA
 #include <WiFi.h>
@@ -108,7 +110,7 @@ void receiveUpload(WebServer& web) {
         return;
       }
       if (!gh::firmwareUploadOnLan(web) || updatePassword.isEmpty() || web.header(UploadHeader) != "1" ||
-          !web.authenticate("admin", updatePassword.c_str()) || upload.name != "firmware") {
+          !gh::authenticateWebRequest(web, Realm, updatePassword.c_str()) || upload.name != "firmware") {
         return;
       }
 #ifdef GREENHOUSE_FIRMWARE_PULL
@@ -284,6 +286,12 @@ form.addEventListener('submit', (event) => {
 }
 
 bool gh::handleFirmwareUpdateCommand(const char* command) {
+#if defined(GREENHOUSE_FIRMWARE_PULL) && (defined(GREENHOUSE_LORA_GATEWAY) || defined(GREENHOUSE_RELAY_MAINTENANCE))
+  if (strcmp(command, "SETUP PASSWORD") == 0) {
+    printGatewaySetupPassword();
+    return true;
+  }
+#endif
   if (strcmp(command, "OTA PASSWORD") != 0) {
     return false;
   }
@@ -335,6 +343,23 @@ bool gh::firmwareUpdatePasswordMatches(const String& password) {
          mbedtls_ct_memcmp(password.c_str(), updatePassword.c_str(), password.length()) == 0;
 }
 
+bool gh::authorizeGatewayWeb(WebServer& web, const String* csrf, bool allowSetup) {
+  web.sendHeader("Cache-Control", "no-store");
+  if (web.client().localIP() == WiFi.softAPIP() && WiFi.softAPIP() != IPAddress()) {
+    if (!allowSetup) {
+      web.send(403, "text/plain", "This page requires a connection on the home network.");
+      return false;
+    }
+  } else if (!trustedRemoteTunnelRequest(web)) {
+    const char* password = updatePassword.isEmpty() ? gatewaySetupPassword() : updatePassword.c_str();
+    return authorizeWeb(web, "Greenhouse dashboard", password, csrf);
+  }
+  if (csrf && (csrf->isEmpty() || web.arg("csrf") != *csrf)) {
+    web.send(403, "text/plain", "Open Settings again and retry.");
+    return false;
+  }
+  return true;
+}
 bool gh::stageFirmwareUpdatePassword(uint32_t address, const char* password) {
   PendingPassword pending{};
   pending.partitionAddress = address;

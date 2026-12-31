@@ -1,6 +1,7 @@
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
 
 #include "RelayHeaters.h"
+#include "FirmwareUpdate.h"
 #include "BleThermometers.h"
 #include "GreenhouseHeaters.h"
 #include "HeaterLora.h"
@@ -174,8 +175,8 @@ void recordEvent(const HeaterRequest& request) {
 }
 
 bool authorize(WebServer& web, const String& csrf, bool setup) {
+  if (!setup) return gh::authorizeGatewayWeb(web, &csrf);
   web.sendHeader("Cache-Control", "no-store");
-  if (!setup && csrf.length() && web.arg("csrf") == csrf) return true;
   web.send(403, "text/plain", "Open the relay dashboard again and retry.");
   return false;
 }
@@ -466,6 +467,7 @@ void gh::registerRelayHeaters(WebServer& web, const String& csrf, bool (*viaSetu
       web.send(403, "text/plain", "Open the relay dashboard on the LAN.");
       return;
     }
+    if (!gh::authorizeGatewayWeb(web)) return;
     HeaterJob copy[HeaterJobCapacity];
     portENTER_CRITICAL(&jobLock);
     memcpy(copy, jobs, sizeof(copy));

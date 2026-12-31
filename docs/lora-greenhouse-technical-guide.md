@@ -34,7 +34,7 @@ The house gateway normally stays on the home Wi-Fi. Both gateways serve their ow
 
 In **Settings → Scan Wi-Fi networks**, results include SSID, BSSID and RSSI and are sorted strongest first. When several access points serve the saved SSID, the firmware tries the strongest compatible one first. The gateway gives its saved network 30 seconds to connect before starting the setup hotspot. With no network configured, setup is available immediately. The relay offers its setup network while maintenance Wi-Fi is enabled.
 
-On the T190, scan the setup QR code. On the C6L, join the `Greenhouse-Relay-…` network shown in the USB log. Both use the built-in setup password `admin123`. Open the network sign-in prompt or visit `http://192.168.4.1/settings`.
+On the T190, scan the setup QR code. On the C6L, join the `Greenhouse-Relay-…` network shown in the USB log and read the setup key on the Wi-Fi screen. Join the two displayed key lines without spaces. Open the network sign-in prompt or visit `http://192.168.4.1/settings`.
 
 ## 2. VPS deployment
 
@@ -94,7 +94,8 @@ The template serves the firmware tree read-only.
 | Firmware downloads and file listings under `https://firmware.ste7an.nl/greenhouse/` | `greenhouse-update` by default | VPS file `/home/stefan/projects/greenhouse/greenhouse.htpasswd`, mounted read-only at `/etc/nginx/greenhouse.htpasswd`. The line for the account has the form `username:bcrypt-hash` when maintained with `htpasswd -B`. Nginx checks it with HTTP Basic Auth over HTTPS. |
 | Local firmware upload at `/firmware` on home Wi-Fi | `admin` | Each board keeps its own NVS string under `otaPassword`. On the house gateway it is in partition `ghsettings`, namespace `greenhouse`. On the BLE relay it is in partition `nvs`, namespace `relay-maint`. The stored value is the password itself. The upload page uses HTTP Digest authentication. The relay's **Turn Wi-Fi off** form checks the same saved string. |
 | Home Wi-Fi, including the relay's maintenance connection | Wi-Fi SSID | The house stores the password in the `wifiPassword` field of the `config` blob in `ghsettings` / `greenhouse`. The relay stores it in the `password` field of the `wifiConfig` blob in `nvs` / `relay-maint`. Both fields hold the password string. |
-| Temporary setup hotspot | Setup SSID shown by the gateway | The gateways use the built-in `admin123` passphrase defined as `DefaultSetupWifiPassword` in [`include/SetupWifi.h`](../include/SetupWifi.h). It is a literal string in the application. The T190 includes it in the setup QR code. |
+| LAN dashboard and online updater opened over the LAN | `admin` | Uses the device's saved `otaPassword`. A device without a saved OTA password uses its setup key. The remote dashboard uses the Traefik login. |
+| Temporary setup hotspot | Setup SSID shown by the gateway | The gateway generates a 16-character hexadecimal WPA2 passphrase on first use and saves it in `setupApKey` in the same NVS namespace as `otaPassword`. The T190 includes it in the QR code. The C6L shows it on the Wi-Fi screen. The hotspot allows Wi-Fi configuration and scans. |
 
 The optional build-time Wi-Fi defaults are the `Esp32WifiSsid` and `Esp32WifiPassword` strings in the Git-ignored `include/Esp32RelayWifi.local.h`. A build that uses those defaults can carry them in its app-only `.bin`. Saved Wi-Fi settings take precedence when present.
 
@@ -215,7 +216,7 @@ The browser uses regular HTTP requests. For remote access, the VPS carries those
 
 | Page | Refresh and data source |
 | --- | --- |
-| House dashboard at `/` or `/history` | Loads `/api/history` first. Polls `/api/status` two seconds after each completed refresh. Refetches history when the version or clock-ready flag changes. The history version contains the gateway boot session and history revision. |
+| House dashboard at `/` or `/history` | From T190 v1.9, loads `/api/history/recent` first. **Load all history** switches to `/api/history` for the tab. Polls `/api/status` two seconds after each completed refresh. Refetches the selected amount when the version or clock-ready flag changes. The history version contains the gateway boot session and history revision. |
 | House **LoRa link** at `/lora` | The HTML page reloads every 10 seconds. It shows the two radio directions, report/probe counters, and the latest reported relay diagnostics. |
 | Greenhouse dashboard at `/relay/` | Polls `/relay/api/status` every two seconds. With LAN access the route is simply `/api/status`. The JSON includes temperature, humidity, LoRa reply counters, IP, tunnel state and firmware version. |
 | Heater controls | Poll `heater/status` about every 1.25 seconds while a submitted job is pending. |
@@ -228,8 +229,21 @@ The browser updates the current readings in place and redraws the table and grap
 
 | Gateway | Forwarded reads | Forwarded writes |
 | --- | --- | --- |
-| House | `/`, `/history`, `/settings`, `/api/status`, `/api/history`, `/api/wifi/scan`, `/lora`, `/heaters`, `/heater/status`, `/firmware/online`, `/firmware/online/status` | Online firmware, Wi-Fi settings and scanning, history clear, supported Bluetooth and alert/sampling forms, and heater configuration and sends |
+| House | `/`, `/history`, `/settings`, `/api/status`, `/api/history/recent`, `/api/history`, `/api/wifi/scan`, `/lora`, `/heaters`, `/heater/status`, `/firmware/online`, `/firmware/online/status` | Online firmware, Wi-Fi settings and scanning, history clear, supported Bluetooth and alert/sampling forms, and heater configuration and sends |
 | Greenhouse | `/`, `/api/status`, `/settings`, `/api/wifi/scan`, `/heater/status`, `/firmware/online`, `/firmware/online/status` under `/relay` | Online firmware, Wi-Fi settings and scanning, Wi-Fi off, and heater configuration and sends under `/relay` |
+
+The house dashboard starts with the latest 25 saved records from `/api/history/recent`. **Load all history** retrieves the full retained history from `/api/history` for that tab.
+
+Both history API routes return compact arrays in the order the house gateway stored them.
+
+| Record | Array fields |
+| --- | --- |
+| Sensor reading | Timestamp in Unix seconds, temperature in hundredths of °C, battery millivolts, rounded humidity percent, battery percent, pressure placeholder, high-resolution humidity placeholder, BLE RSSI at the relay, house Wi-Fi RSSI |
+| Heater event | The same nine columns followed by action, command source, and LoRa uplink RSSI. The event has its own temperature, humidity, and BLE signal. Its unused battery and Wi-Fi fields contain placeholders. |
+
+Heater actions are `1` for heater 1 on, `2` for heater 1 off, `3` for heater 2 on, and `4` for heater 2 off. Command sources are `0` for a temperature trigger, `1` for the greenhouse relay page, and `2` for the house page. A late heater event keeps its event time, so it can have an earlier timestamp than readings stored before it. The dashboard sorts by timestamp for display.
+
+A timestamp of `0` indicates an unavailable wall-clock time. The house gateway can infer it from uptime after time sync in the same boot session. The table shows **Time unavailable** when it cannot. For battery fields, `0` mV indicates unavailable voltage, and `-1` indicates unavailable percentage.
 
 Python serves the remote house catalog directly. On the greenhouse relay, **Load firmware list** sends the request to the device to read its own target catalog. The `/relay` redirect adds a trailing slash so browser-relative links stay under that prefix. After adding or changing a forwarded route, rebuild the deployed relay container as well as updating any affected firmware.
 
@@ -257,7 +271,7 @@ For diagnosis, compare **Gateway replies accepted by radio** with **Replies conf
 
 The greenhouse relay owns the four KaKu action slots and saves them in NVS. Each of the two thresholds can map a falling and a rising crossing to an action. A fresh BLE temperature is evaluated locally at the configured interval, **five minutes** by default. Local heater sensing and transmission continue with Wi-Fi off.
 
-The house queues a settings change or a manual action and sends it in a reply slot opened by a heater probe from the greenhouse relay. That schedule gives each side a turn to transmit. Both firmware images need the same dedicated 16-byte `HeaterLoraKey` in the ignored `include/HeaterLora.local.h`. The heater protocol uses AES-CCM with a protected payload and authenticated header. Packet session, slot, ID and configuration revision track the current exchange and prevent outdated settings from being applied. The greenhouse relay reports the result back during a later probe. It queues heater events for the house to log. The house acknowledges events through the same exchange. After a full relay erasure, provision a new shared heater key in both images before using remote heater control again.
+The house queues a settings change or a manual action and sends it in a reply slot opened by a heater probe from the greenhouse relay. That schedule gives each side a turn to transmit. From C6L v1.17 and T190 relay v1.2, the relay normally opens a slot every three seconds after an authenticated heater reply. Three consecutive missed heater replies restore the slower probe rate. Temperature reports still take precedence and may make a slot arrive later. Both firmware images need the same dedicated 16-byte `HeaterLoraKey` in the ignored `include/HeaterLora.local.h`. The heater protocol uses AES-CCM with a protected payload and authenticated header. Packet session, slot, ID and configuration revision track the current exchange and prevent outdated settings from being applied. The greenhouse relay reports the result back during a later probe. It queues heater events for the house to log. The house acknowledges events through the same exchange. After a full relay erasure, provision a new shared heater key in both images before using remote heater control again.
 
 Connect the optional KaKu transmitter DATA and a common ground to the greenhouse relay. On the **T190 BLE relay**, DATA uses **GPIO2**, shared with QuickLink SDA. Leave QuickLink I²C free while using the transmitter. On the **C6L BLE relay**, DATA uses **GPIO5** on the Grove port.
 
@@ -273,6 +287,7 @@ Use the USB serial console at 115200 baud. Set the terminal to CR, LF or CR/LF a
 | BLE relay | `BLE SELECT AA:BB:CC:DD:EE:FF` | Saves that thermometer address to NVS and starts following it. This selection survives ordinary restarts and app-only updates. |
 | BLE relay | `LORA CHECK` | Reinitializes the onboard SX1262 when the radio is idle. Look for `SX1262 ready at 869.525 MHz` in the serial output. |
 | House gateway and BLE relay | `OTA PASSWORD` | Generates, saves, and prints a new local OTA password for `admin`. On the BLE relay, that password also applies to the **Turn Wi-Fi off** form. |
+| House gateway and BLE relay | `SETUP PASSWORD` | Prints that device's setup hotspot password over USB. Enable maintenance Wi-Fi on the BLE relay first. |
 | House gateway | `STATUS` | Prints the saved sample interval and the shared radio pairing flag. Use **LoRa link** for live link status. |
 | House gateway | `INTERVAL <seconds>` | Saves the house history sampling interval, 10–3,600 seconds. The LoRa report rate and heater evaluation interval are independent. |
 

@@ -311,22 +311,23 @@ void LoraGateway::finishHeaterJob(HeaterProgress progress) {
 }
 
 void LoraGateway::showHeaters(WebServer& web, const String& csrf) const {
-  web.sendHeader("Cache-Control", "no-store");
-  web.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  web.send(200, "text/html; charset=utf-8", "");
-  web.sendContent_P(PageStart);
-  web.sendContent_P(PSTR("Greenhouse heaters"));
-  web.sendContent_P(PageStyleAndBody);
-  web.sendContent_P(PSTR("<header><nav><strong>Greenhouse</strong><a href='/history'>Dashboard</a>"
+#ifdef GREENHOUSE_T190
+  web.client().setNoDelay(true);
+#endif
+  HtmlResponse page(web, 12000);
+  page.sendContent_P(PageStart);
+  page.sendContent_P(PSTR("Greenhouse heaters"));
+  page.sendContent_P(PageStyleAndBody);
+  page.sendContent_P(PSTR("<header><nav><strong>Greenhouse</strong><a href='/history'>Dashboard</a>"
                          "<a href='/lora'>LoRa link</a></nav></header><main><h1>Greenhouse heaters</h1>"));
   if (heaterLinkOnline()) {
-    showHeaterForms(web, csrf, heaterConfig_, heaterSession_, heaterRevision_, heaterIntervalSupported_);
+    showHeaterForms(page, csrf, heaterConfig_, heaterSession_, heaterRevision_, heaterIntervalSupported_);
   } else {
-    web.sendContent_P(PSTR("<p>Waiting for heater settings from the greenhouse relay.</p>"
+    page.sendContent_P(PSTR("<p>Waiting for heater settings from the greenhouse relay.</p>"
                            "<p><a href='/heaters'>Refresh after the next relay probe</a></p>"));
   }
-  web.sendContent_P(PSTR("</main></body></html>"));
-  web.sendContent("");
+  page.sendContent_P(PSTR("</main></body></html>"));
+  page.finish();
 }
 
 void LoraGateway::heaterStatus(WebServer& web) const {

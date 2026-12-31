@@ -1,6 +1,7 @@
 #ifdef GREENHOUSE_UNIT_C6L
 
 #include "UnitC6lRelayDisplay.h"
+#include "SetupWifi.h"
 #include "BleThermometers.h"
 #include "FirmwareUpdate.h"
 #include "RelayMaintenance.h"
@@ -217,7 +218,15 @@ void gh::showUnitC6lRelay(const LoraReport& sample, LoraDisplayLink link, uint8_
   if (updating) {
     showUnitC6lMain();
   } else if (current.view == ScreenView::WifiIp) {
-    formatIpRows(current, wifi.ip, wifi.enabled);
+    if (wifi.setup && !wifi.connected) {
+      strlcpy(current.rows[0], wifi.ip, sizeof(current.rows[0]));
+      strlcpy(current.rows[1], "Setup key", sizeof(current.rows[1]));
+      const char* password = gatewaySetupPassword();
+      snprintf(current.rows[2], sizeof(current.rows[2]), "%.8s", password);
+      snprintf(current.rows[3], sizeof(current.rows[3]), "%.8s", password + 8);
+    } else {
+      formatIpRows(current, wifi.ip, wifi.enabled);
+    }
   } else if (current.view == ScreenView::Lora) {
     const char* status = link == LoraDisplayLink::Connected ? "Connected" :
                          link == LoraDisplayLink::Failed ? "No reply" : "Waiting";
@@ -235,8 +244,6 @@ void gh::showUnitC6lRelay(const LoraReport& sample, LoraDisplayLink link, uint8_
     strlcpy(current.rows[0], receiving ? "Receiving" : "No signal", sizeof(current.rows[0]));
     if (sample.battery <= 100) {
       snprintf(current.rows[1], sizeof(current.rows[1]), "BAT %u%%", sample.battery);
-    } else {
-      strlcpy(current.rows[1], "BAT --%", sizeof(current.rows[1]));
     }
     if (receiving) {
       snprintf(current.rows[2], sizeof(current.rows[2]), "%d dBm", sample.bleRssi);
@@ -263,7 +270,9 @@ void gh::showUnitC6lRelay(const LoraReport& sample, LoraDisplayLink link, uint8_
   if (current.view == ScreenView::Ota) {
     drawOtaProgress(current);
   } else if (current.view == ScreenView::WifiIp) {
-    if (current.rows[1][0]) {
+    if (current.rows[3][0]) {
+      for (int i = 0; i < 4; ++i) drawLine(current.rows[i], 11 + i * 9);
+    } else if (current.rows[1][0]) {
       frame.setTextSize(IpTextWidthScale, 2);
       frame.drawString(current.rows[0], Width / 2, 10);
       frame.drawString(current.rows[1], Width / 2, 29);

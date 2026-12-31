@@ -5,6 +5,7 @@
 #include "GreenhouseLora.h"
 #include "RelayMaintenance.h"
 #if defined(GREENHOUSE_T190_RELAY) || defined(GREENHOUSE_UNIT_C6L)
+#include "GatewayLoopWatchdog.h"
 #include "Sx1262Radio.h"
 #endif
 #ifdef GREENHOUSE_UNIT_C6L
@@ -14,6 +15,7 @@
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
 #include "HeaterLora.h"
 #include "RelayHeaters.h"
+#include "SetupWifi.h"
 #endif
 #ifdef GREENHOUSE_UNIT_C6L
 #include "UnitC6lBleGatt.h"
@@ -29,6 +31,10 @@ SET_LOOP_TASK_STACK_SIZE(6144)
 #endif
 
 namespace {
+
+#if defined(GREENHOUSE_T190_RELAY) || defined(GREENHOUSE_UNIT_C6L)
+gh::GatewayLoopWatchdog loopWatchdog;
+#endif
 
 enum class State { CheckRadio, Configure, Idle, SetSender, Send, Turnaround, SetReceiver, Listen };
 #if defined(GREENHOUSE_T190_RELAY) || defined(GREENHOUSE_UNIT_C6L)
@@ -84,6 +90,12 @@ bool sendingProbe = false;
 bool heaterProbe;
 bool heaterLinkOnline;
 uint32_t nextHeaterProbeAt;
+#if defined(GREENHOUSE_T190_RELAY) || defined(GREENHOUSE_UNIT_C6L)
+constexpr uint32_t FastHeaterProbeMs = 3000;
+constexpr uint32_t ProbeAfterReportMs = 1000;
+constexpr uint8_t FastHeaterMissLimit = 3;
+uint8_t fastHeaterMisses;
+#endif
 #endif
 uint32_t probeSequence = 0;
 uint32_t completedProbes = 0;
@@ -201,6 +213,10 @@ void usbCommand(const char* line) {
   }
 #endif
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
+  if (strcmp(line, "SETUP PASSWORD") == 0) {
+    gh::printGatewaySetupPassword();
+    return;
+  }
   if (strcmp(line, "OTA PASSWORD") == 0) {
     gh::requestRelayOtaPassword();
     return;
@@ -328,17 +344,29 @@ void prepareReport(uint32_t now) {
   readSensor(report);
 }
 
+#if defined(GREENHOUSE_TTGO_LORA) || defined(GREENHOUSE_UNIT_C6L)
+uint32_t probeInterval() {
+#if defined(GREENHOUSE_T190_RELAY) || defined(GREENHOUSE_UNIT_C6L)
+  if (heaterLinkOnline) return FastHeaterProbeMs;
+#endif
+  return gh::LoraProbeIntervalMs;
+}
+#endif
+
 void startExchange(uint32_t now) {
   if (static_cast<int32_t>(now - nextReportAt) >= 0) {
     nextReportAt = now + gh::LoraReportIntervalMs;
 #if defined(GREENHOUSE_TTGO_LORA) || defined(GREENHOUSE_UNIT_C6L)
-    nextProbeAt = now + gh::LoraProbeIntervalMs;
+    nextProbeAt = now + probeInterval();
+#if defined(GREENHOUSE_T190_RELAY) || defined(GREENHOUSE_UNIT_C6L)
+    if (heaterLinkOnline) nextProbeAt = now + ProbeAfterReportMs;
+#endif
 #endif
     sendingProbe = false;
     prepareReport(now);
 #if defined(GREENHOUSE_TTGO_LORA) || defined(GREENHOUSE_UNIT_C6L)
   } else if (nextProbeAt && static_cast<int32_t>(now - nextProbeAt) >= 0) {
-    nextProbeAt = now + gh::LoraProbeIntervalMs;
+    nextProbeAt = now + probeInterval();
     // Leave room for the telemetry exchange if timing slipped.
     if (static_cast<int32_t>(nextReportAt - now) < 3000) return;
     sendingProbe = true;
@@ -556,7 +584,13 @@ void serviceRadio() {
         if (size == sizeof(reply)) {
           memcpy(&reply, bytes, sizeof(reply));
           acknowledged = gh::receiveRelayHeaterReply(reply, sequence);
-          if (acknowledged) heaterLinkOnline = true;
+          if (acknowledged) {
+#if defined(GREENHOUSE_T190_RELAY) || defined(GREENHOUSE_UNIT_C6L)
+            if (!heaterLinkOnline) nextProbeAt = now + FastHeaterProbeMs;
+            fastHeaterMisses = 0;
+#endif
+            heaterLinkOnline = true;
+          }
         }
       } else
 #endif
@@ -586,8 +620,22 @@ void serviceRadio() {
             state = State::Idle;
             break;
           }
+#if defined(GREENHOUSE_T190_RELAY) || defined(GREENHOUSE_UNIT_C6L)
+          if (++fastHeaterMisses >= FastHeaterMissLimit) {
+            heaterLinkOnline = false;
+            nextHeaterProbeAt = now;
+            nextProbeAt = now + gh::LoraProbeIntervalMs;
+          }
+          countProbe();
+          Serial.println("No LoRa heater acknowledgement");
+          noteLinkFailure();
+          // A missed reply leaves the SX1262 healthy in receive mode.
+          state = State::Idle;
+          break;
+#else
           heaterLinkOnline = false;
           nextHeaterProbeAt = now;
+#endif
         }
 #endif
         countProbe();
@@ -733,9 +781,15 @@ void setup() {
 #endif
   Serial.printf("Greenhouse LoRa relay %08lX. Type BLE LIST to see thermometers.\r\n",
                 static_cast<unsigned long>(report.node));
+#if defined(GREENHOUSE_T190_RELAY) || defined(GREENHOUSE_UNIT_C6L)
+  loopWatchdog.begin(20000);
+#endif
 }
 
 void loop() {
+#if defined(GREENHOUSE_T190_RELAY) || defined(GREENHOUSE_UNIT_C6L)
+  loopWatchdog.heartbeat();
+#endif
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
   gh::serviceRelayMaintenance();
 #endif

@@ -5,7 +5,7 @@
 namespace gh {
 
 void beginTtgoLoraDisplay();
-void showTtgoLoraSetupWifi(const char* ssid);
+void showTtgoLoraSetupWifi(const char* ssid, const char* password);
 
 void showTtgoLoraRelay(int16_t temperature, uint16_t humidity, int rssi, int snr,
                        uint32_t probes, uint32_t probeReplies, LoraDisplayLink link, uint8_t heaterOnMask);

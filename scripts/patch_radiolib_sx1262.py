@@ -1,4 +1,4 @@
-"""Bound the SX1262 BUSY waits in the C6L's pinned RadioLib dependency."""
+"""Bound the SX1262 BUSY waits in the gateways' pinned RadioLib dependency."""
 
 from pathlib import Path
 

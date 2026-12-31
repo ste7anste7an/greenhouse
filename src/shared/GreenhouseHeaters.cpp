@@ -337,13 +337,9 @@ for (const form of [document.getElementById('heater-send'), document.getElementB
 
 }  // namespace
 
-void gh::showHeaterForms(WebServer& web, const String& csrf, const HeaterConfig& data,
-                         uint32_t peerSession, uint16_t peerRevision, bool showInterval) {
-  writeHeaterForms(web, csrf, data, peerSession, peerRevision, showInterval);
-}
-
-void gh::showHeaterForms(HtmlResponse& page, const String& csrf, const HeaterConfig& data) {
-  writeHeaterForms(page, csrf, data, 0, 0, true);
+void gh::showHeaterForms(HtmlResponse& page, const String& csrf, const HeaterConfig& data,
+                        uint32_t peerSession, uint16_t peerRevision, bool showInterval) {
+  writeHeaterForms(page, csrf, data, peerSession, peerRevision, showInterval);
 }
 
 #endif

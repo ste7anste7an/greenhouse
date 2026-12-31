@@ -287,13 +287,13 @@ void gh::beginTtgoLoraDisplay() {
 }
 
 #if defined(GREENHOUSE_LORA_GATEWAY) || defined(GREENHOUSE_RELAY_MAINTENANCE)
-void gh::showTtgoLoraSetupWifi(const char* ssid) {
+void gh::showTtgoLoraSetupWifi(const char* ssid, const char* password) {
   if (showingSetup) return;
   showingSetup = true;
   drawnRows = 0;
   auto& display = ttgoDisplay();
   display.fillScreen(TFT_BLACK);
-  const String qr = setupWifiQr(ssid, DefaultSetupWifiPassword);
+  const String qr = setupWifiQr(ssid, password);
   display.qrcode(qr.c_str(), 6, 6, 123, 4, true);
   display.setTextSize(1);
   display.setTextColor(TFT_WHITE, TFT_BLACK);
@@ -303,7 +303,7 @@ void gh::showTtgoLoraSetupWifi(const char* ssid) {
   const int split = network.lastIndexOf('-') + 1;
   display.drawString(network.substring(0, split), left, 46);
   display.drawString(network.substring(split), left, 58);
-  display.drawString(DefaultSetupWifiPassword, left, 79);
+  display.drawString(password, left, 79);
   display.drawString("Open in browser", left, 101);
   display.drawString("192.168.4.1", left, 113);
 }
@@ -320,7 +320,7 @@ void gh::showTtgoLoraRelay(int16_t temperature, uint16_t humidity, int rssi, int
   if (showingWifiDiagnostics) return;
 #endif
   if (wifi.setup && !wifi.connected) {
-    showTtgoLoraSetupWifi(relaySetupNetworkName());
+    showTtgoLoraSetupWifi(relaySetupNetworkName(), gatewaySetupPassword());
     return;
   }
   const bool blinkOn = millis() % 1000 < 500;
@@ -434,6 +434,7 @@ void gh::showTtgoLoraGatewayUpdate(FirmwareDownloadProgress progress) {
 void gh::showTtgoLoraGateway(const char* ip, const char* clock, int16_t temperature, uint16_t humidity,
                             uint8_t batteryPercent, uint8_t heaterOutputs,
                             bool heard, bool online, bool remoteConnected) {
+  const RowGraphic battery = batteryPercent <= 100 ? RowGraphic{GraphicKind::BleBattery, batteryPercent} : RowGraphic{};
   char text[40];
   snprintf(text, sizeof(text), "Wi-Fi   %s", clock);
   const uint16_t tunnelIcon = tunnelStatusColor(remoteConnected, millis() % 1000 < 500);
@@ -447,13 +448,13 @@ void gh::showTtgoLoraGateway(const char* ip, const char* clock, int16_t temperat
   const auto progress = firmwareDownloadProgress();
   if (progress.phase != FirmwareDownloadPhase::Idle) {
     if (progress.phase == FirmwareDownloadPhase::Failed) {
-      drawConditions(2, temperature, humidity, {GraphicKind::BleBattery, batteryPercent});
+      drawConditions(2, temperature, humidity, battery);
     }
     showTtgoLoraGatewayUpdate(progress);
     return;
   }
 #endif
-  drawConditions(2, temperature, humidity, {GraphicKind::BleBattery, batteryPercent});
+  drawConditions(2, temperature, humidity, battery);
   drawRow(4, 1.5f, remoteConnected ? TFT_GREEN : TFT_RED, TFT_BLACK,
           remoteConnected ? "Remote connected" : "Remote not connected");
 }

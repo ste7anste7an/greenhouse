@@ -146,7 +146,7 @@ void gh::appendWifiSettings(String& page, const __FlashStringHelper* action, con
   if (*ssid && !wifiPasswordSaved) page += F(" checked");
   page += F("> Open network</label><button>Save Wi-Fi</button></form></section>"
             "<section><h2>Setup Wi-Fi</h2><p>If the gateway cannot join your network, connect to its "
-            "setup access point with password <strong>admin123</strong> and open "
+            "setup access point using the password shown on its display, then open "
             "<a href=\"http://192.168.4.1/\">192.168.4.1</a>.</p></section>");
 }
 

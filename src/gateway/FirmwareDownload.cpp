@@ -696,9 +696,15 @@ void gh::registerFirmwareDownload(WebServer& web, const String& csrf) {
 #ifdef GREENHOUSE_DEVICE_FIRMWARE_CATALOG
   catalogLock = xSemaphoreCreateMutex();
 #endif
+#if defined(GREENHOUSE_LORA_GATEWAY) || defined(GREENHOUSE_RELAY_MAINTENANCE)
+  web.on(PagePath, HTTP_GET, [&web, &csrf] { if (authorizeGatewayWeb(web)) showPage(web, csrf); });
+  web.on(PagePath, HTTP_POST, [&web, &csrf] { if (authorizeGatewayWeb(web, &csrf)) queueDownload(web, csrf); });
+  web.on("/firmware/online/status", HTTP_GET, [&web] { if (authorizeGatewayWeb(web)) showStatus(web); });
+#else
   web.on(PagePath, HTTP_GET, [&web, &csrf] { showPage(web, csrf); });
   web.on(PagePath, HTTP_POST, [&web, &csrf] { queueDownload(web, csrf); });
   web.on("/firmware/online/status", HTTP_GET, [&web] { showStatus(web); });
+#endif
 }
 
 #endif

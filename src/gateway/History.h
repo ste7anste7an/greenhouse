@@ -82,7 +82,7 @@ class History {
   bool begin();
   bool append(const Reading& reading);
   bool clear();
-  bool visit(const std::function<bool(const Reading&)>& visitor) const;
+  bool visit(const std::function<bool(const Reading&)>& visitor, size_t limit = SIZE_MAX) const;
 #ifndef GREENHOUSE_BLE_SENSOR
   const Reading& at(size_t index) const;
   const Reading* find(uint32_t nodeSession, uint16_t sequence) const;

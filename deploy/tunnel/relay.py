@@ -29,7 +29,7 @@ RELAY_POST_PATHS = {
 MAX_REQUEST = 4096
 MAX_RESPONSE = 256 * 1024
 GET_PATHS = {
-    "/", "/history", "/settings", "/api/status", "/api/wifi/scan", "/api/history",
+    "/", "/history", "/settings", "/api/status", "/api/wifi/scan", "/api/history", "/api/history/recent",
     "/lora", "/heaters", "/heater/status", "/firmware/online", "/firmware/online/status",
 }
 POST_PATHS = {
