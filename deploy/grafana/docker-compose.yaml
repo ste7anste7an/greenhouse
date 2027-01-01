@@ -1,0 +1,48 @@
+services:
+  grafana:
+    image: grafana/grafana:13.4.1
+    restart: unless-stopped
+    environment:
+      GF_SERVER_ROOT_URL: https://${TUNNEL_DOMAIN:-greenhouse.ste7an.nl}/analytics/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_SECURITY_ADMIN_USER: greenhouse
+      GF_SECURITY_ADMIN_PASSWORD: ${GREENHOUSE_GRAFANA_ADMIN_PASSWORD:?Set a Grafana admin password}
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/greenhouse/dashboards/overview.json
+      GREENHOUSE_DB_HOST: ${GREENHOUSE_DB_HOST:?Set the Supabase session pooler}
+      GREENHOUSE_DB_USER: ${GREENHOUSE_DB_USER:?Set the Supabase read-only Grafana role}
+      GREENHOUSE_DB_PASSWORD: ${GREENHOUSE_DB_PASSWORD:?Set the Grafana database password}
+    volumes:
+      - greenhouse-grafana-data:/var/lib/grafana
+      - type: bind
+        source: ${GREENHOUSE_GRAFANA_DIRECTORY:-/home/stefan/projects/greenhouse/grafana}/provisioning
+        target: /etc/grafana/provisioning
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${GREENHOUSE_GRAFANA_DIRECTORY:-/home/stefan/projects/greenhouse/grafana}/dashboards
+        target: /var/lib/greenhouse/dashboards
+        read_only: true
+        bind:
+          create_host_path: false
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [proxy]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: proxy
+      traefik.http.routers.greenhouse-analytics.entrypoints: websecure
+      traefik.http.routers.greenhouse-analytics.rule: "Host(`${TUNNEL_DOMAIN:-greenhouse.ste7an.nl}`) && (Path(`/analytics`) || PathPrefix(`/analytics/`))"
+      traefik.http.routers.greenhouse-analytics.priority: "50"
+      traefik.http.routers.greenhouse-analytics.service: greenhouse-analytics
+      traefik.http.services.greenhouse-analytics.loadbalancer.server.port: "3000"
+
+volumes:
+  greenhouse-grafana-data:
+
+networks:
+  proxy:
+    external: true

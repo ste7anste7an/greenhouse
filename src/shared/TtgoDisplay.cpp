@@ -71,7 +71,7 @@ void gh::beginTtgoDisplay() {
   display.setPanel(&panel);
   display.init();
   display.setRotation(1);
-  display.setBrightness(96);
+  display.setBrightness(TftDefaultBrightness);
   display.fillScreen(TFT_BLACK);
 }
 

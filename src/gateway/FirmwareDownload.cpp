@@ -458,7 +458,7 @@ void showPage(WebServer& web, const String& csrf) {
 <select id='firmware' name='file' required hidden disabled><option value=''>Choose firmware</option></select>
 <input id='firmware-filename' name='file' placeholder='firmware.bin' maxlength='48' required>
 <label for='download-user'>Download username</label>
-<input id='download-user' name='user' value='greenhouse-update' maxlength='64' required>
+<input id='download-user' name='user' value='admin' maxlength='64' required>
 <label for='firmware-password'>Firmware password</label>
 <input id='firmware-password' name='password' type='password' maxlength='128' required>
 <p class='muted'>After a successful update, use this same password for local OTA.</p>

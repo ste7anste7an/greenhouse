@@ -6,7 +6,11 @@
 
 namespace gh {
 bool firmwareUploadOnLan(WebServer& web);
-void registerFirmwareUpdate(WebServer& web, Preferences& settings, bool settingsReady);
+void registerFirmwareUpdate(WebServer& web, Preferences& settings, bool settingsReady
+#ifdef GREENHOUSE_FIRMWARE_PULL
+                            , void (*onLocalUpload)(bool) = nullptr
+#endif
+                            );
 bool handleFirmwareUpdateCommand(const char* command);
 void finishFirmwareUpdateRequest();
 void confirmFirmwareBoot(bool storageReady);

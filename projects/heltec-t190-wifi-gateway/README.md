@@ -9,6 +9,29 @@ the thermometer’s charge. The **H1** and **H2** fans spin green when the
 relay reports ON and stay still when it reports OFF. A question mark
 indicates an unknown state.
 
+Under **Settings → Display backlight**, select **Always on** or **On when
+key pressed**. From v1.14, tap the lower **BOOT** button (GPIO0) with USB on
+the left to light the display for 30 seconds in key mode. Tap again to restart
+the timer. The backlight also comes on at boot and stays lit during local and
+online firmware updates.
+In key mode, the 30-second timeout starts after boot or when an update ends.
+The gateway saves the selection across restarts.
+
+Under **Settings → Keep-alive LED**, set the pulse interval and peak brightness.
+The GPIO0 LED defaults to a pulse every five seconds at brightness 20 out of
+255. Each pulse fades in, holds, and fades out for 300 ms each. Brightness 0
+disables the light. The BOOT button and the LED share GPIO0. **LED on** holds
+the selected brightness, **LED off** turns it off, and **Resume pulse** restarts
+the pulse schedule. A reboot resumes pulse mode with the saved interval and
+brightness.
+
+The **Readings** table records both heaters' last known commanded states
+with each new measurement. The heater event views show individual commands.
+
+**Sync to Supabase** requests an immediate poll from the VPS collector.
+On the LAN, it opens the remote sign-in and sync page. **Grafana dashboard**
+opens the cloud history and statistics.
+
 Attach an 868 MHz antenna. The gateway and relay use 869.525 MHz, SF7, 125 kHz
 bandwidth, coding rate 4/5, an eight-symbol preamble and 5 dBm.
 

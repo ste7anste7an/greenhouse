@@ -20,7 +20,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 HOST = 'stefan@pt.ste7an.nl'
 ROOT = 'https://firmware.ste7an.nl/greenhouse/'
-USER = 'greenhouse-update'
+USER = 'admin'
 NGINX = 'nginx_fw'
 TUNNEL = 'greenhouse-relay-1'
 CATALOGS = {
@@ -142,10 +142,10 @@ def rotate(pass_hash, password):
     original = path.read_bytes()
     if docker('exec', NGINX, 'cat', '/etc/nginx/greenhouse.htpasswd') != original:
         raise RuntimeError('The live firmware password file differs from its host copy.')
-    pattern = rb'(?m)^' + USER.encode() + rb':[^\r\n]*'
+    pattern = rb'(?m)^(?:admin|greenhouse-update):[^\r\n]*'
     changed, count = re.subn(pattern, lambda _: USER.encode() + b':' + pass_hash, original)
     if count != 1:
-        raise RuntimeError('Expected exactly one greenhouse-update account.')
+        raise RuntimeError('Expected exactly one admin or legacy greenhouse-update account.')
     previous_stat = path.stat()
     docker('exec', NGINX, 'nginx', '-t')
     replace_file(path, changed, previous_stat)
@@ -199,7 +199,8 @@ def synchronize(role, password):
     if catalog.get('schema') != 1 or catalog.get('target') != target:
         log(f'{role}: catalog identity did not match the device.')
         return False
-    releases = [item for item in catalog['releases'] if item['version'] == version]
+    release_version = version.split(' ', 1)[1]
+    releases = [item for item in catalog['releases'] if item['version'] in (version, release_version)]
     if len(releases) != 1:
         log(f'{role}: no unique image for the installed version {version}.')
         return False

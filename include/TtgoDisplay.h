@@ -4,6 +4,8 @@
 
 namespace gh {
 
+constexpr uint8_t TftDefaultBrightness = 96;
+
 lgfx::LGFX_Device& ttgoDisplay();
 void beginTtgoDisplay();
 

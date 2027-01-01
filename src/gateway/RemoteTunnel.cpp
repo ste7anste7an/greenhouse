@@ -269,6 +269,15 @@ bool gh::remoteTunnelConnected() {
   return !pauseRequested && connected.load() && !disconnected.load() && WiFi.status() == WL_CONNECTED;
 }
 
+#if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+String gh::remoteDashboardOrigin() {
+  const String tunnelUrl(Esp32TunnelUrl);
+  if (!tunnelUrl.startsWith("wss://")) return String();
+  const int endOfOrigin = tunnelUrl.indexOf('/', 6);
+  return String("https://") + tunnelUrl.substring(6, endOfOrigin < 0 ? tunnelUrl.length() : endOfOrigin);
+}
+#endif
+
 bool gh::trustedRemoteTunnelRequest(WebServer& web) {
   // Compare socket addresses, never HTTP headers supplied by the caller.
 #ifdef GREENHOUSE_UNIT_C6L
@@ -322,6 +331,9 @@ void gh::startRemoteTunnel() {
 void gh::startRemoteTunnel() {}
 bool gh::remoteTunnelConnected() { return false; }
 bool gh::trustedRemoteTunnelRequest(WebServer&) { return false; }
+#if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+String gh::remoteDashboardOrigin() { return String(); }
+#endif
 #ifdef GREENHOUSE_RELAY_MAINTENANCE
 bool gh::pauseRelayTunnel() { return true; }
 void gh::resumeRelayTunnel() {}

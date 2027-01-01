@@ -34,6 +34,14 @@
 #ifdef GREENHOUSE_LORA_GATEWAY
 #include "GatewayLoopWatchdog.h"
 #include "LoraGateway.h"
+#ifdef GREENHOUSE_T190
+#include <driver/ledc.h>
+#include <esp_rom_gpio.h>
+#include <esp_rom_sys.h>
+#include <soc/gpio_sig_map.h>
+#include "T190Board.h"
+#include "TtgoDisplay.h"
+#endif
 #ifdef GREENHOUSE_TTGO_LORA
 #include "TtgoLoraDisplay.h"
 #endif
@@ -91,6 +99,181 @@ namespace {
 
 #if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
 gh::GatewayLoopWatchdog loopWatchdog;
+constexpr char BacklightKey[] = "backlightOnKey";
+constexpr uint32_t BacklightOnMs = 30000;
+constexpr uint32_t BacklightDebounceMs = 40;
+constexpr char KeepAliveLedKey[] = "keepAliveLed";
+// LovyanGFX drives the TFT backlight on channel 7/timer 3.
+constexpr ledc_channel_t KeepAliveLedChannel = LEDC_CHANNEL_2;
+constexpr ledc_timer_t KeepAliveLedTimer = LEDC_TIMER_1;
+constexpr uint32_t KeepAliveLedSignal = LEDC_LS_SIG_OUT0_IDX + KeepAliveLedChannel;
+constexpr uint32_t KeepAlivePhaseMs = 300;
+constexpr uint32_t KeepAliveTickUs = 10000;
+constexpr uint32_t KeepAliveLedDefault =
+    (static_cast<uint32_t>(KeepAliveLedSettings::DefaultInterval) << 8) | KeepAliveLedSettings::DefaultBrightness;
+std::atomic<uint32_t> keepAliveLedConfig{KeepAliveLedDefault};
+std::atomic<KeepAliveLedMode> keepAliveLedMode{KeepAliveLedMode::Pulse};
+bool keepAliveLedPwmReady;
+bool bootButtonTimerRunning;
+bool backlightOnKey;
+bool backlightWakeActive;
+bool backlightLit = true;
+uint32_t backlightWokeAt;
+#ifdef GREENHOUSE_FIRMWARE_PULL
+bool localFirmwareUploading;
+bool firmwareBacklightActive;
+gh::FirmwareDownloadPhase previousFirmwarePhase = gh::FirmwareDownloadPhase::Idle;
+#endif
+std::atomic<bool> backlightPressPending{false};
+
+KeepAliveLedSettings currentKeepAliveLed() {
+  const uint32_t packed = keepAliveLedConfig.load();
+  KeepAliveLedSettings settings;
+  settings.intervalSeconds = packed >> 8;
+  settings.brightness = static_cast<uint8_t>(packed);
+  settings.mode = keepAliveLedMode.load();
+  return settings;
+}
+
+uint8_t keepAlivePulseBrightness(uint32_t elapsedMs, uint8_t peak) {
+  if (elapsedMs < KeepAlivePhaseMs) return peak * elapsedMs / KeepAlivePhaseMs;
+  if (elapsedMs < 2 * KeepAlivePhaseMs) return peak;
+  if (elapsedMs < 3 * KeepAlivePhaseMs) return peak * (3 * KeepAlivePhaseMs - elapsedMs) / KeepAlivePhaseMs;
+  return 0;
+}
+
+void sampleBacklightButton(uint32_t now, bool pressed) {
+  static bool rawPressed;
+  static bool stablePressed;
+  static uint32_t rawChangedAt;
+  if (pressed != rawPressed) {
+    rawPressed = pressed;
+    rawChangedAt = now;
+  }
+  if (pressed != stablePressed && now - rawChangedAt >= BacklightDebounceMs) {
+    stablePressed = pressed;
+    if (pressed) backlightPressPending.store(true, std::memory_order_relaxed);
+  }
+}
+
+void updateKeepAliveLed(void*) {
+  static uint32_t lastConfig;
+  static KeepAliveLedMode lastMode = KeepAliveLedMode::Pulse;
+  static int64_t firstPulseAt;
+  static uint8_t lastBrightness;
+  const int64_t now = esp_timer_get_time();
+  // GPIO0 is wired to both the active-low LED and the grounded BOOT button.
+  // Sample with the open-drain pad released, even at 100% LED brightness.
+  if (keepAliveLedPwmReady && lastBrightness) {
+    esp_rom_gpio_connect_out_signal(gh::t190::StatusLed, SIG_GPIO_OUT_IDX, false, false);
+    esp_rom_delay_us(15);
+  }
+  sampleBacklightButton(now / 1000, gpio_get_level(gh::t190::StatusLed) == 0);
+  if (!keepAliveLedPwmReady) return;
+  if (lastBrightness) {
+    esp_rom_gpio_connect_out_signal(gh::t190::StatusLed, KeepAliveLedSignal, true, false);
+  }
+  const uint32_t packed = keepAliveLedConfig.load();
+  const KeepAliveLedMode mode = keepAliveLedMode.load();
+  const uint32_t intervalMs = (packed >> 8) * 1000;
+  const uint8_t peak = static_cast<uint8_t>(packed);
+  if (packed != lastConfig || mode != lastMode) {
+    lastConfig = packed;
+    lastMode = mode;
+    firstPulseAt = now + static_cast<int64_t>(intervalMs) * 1000;
+  }
+  uint8_t brightness = 0;
+  if (mode == KeepAliveLedMode::On) {
+    brightness = peak;
+  } else if (mode == KeepAliveLedMode::Pulse && peak && now >= firstPulseAt) {
+    brightness = keepAlivePulseBrightness(((now - firstPulseAt) / 1000) % intervalMs, peak);
+  }
+  if (brightness != lastBrightness) {
+    const uint32_t duty = brightness == UINT8_MAX ? 256 : brightness;
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, KeepAliveLedChannel, duty);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, KeepAliveLedChannel);
+    lastBrightness = brightness;
+  }
+}
+
+bool configureKeepAlivePwm() {
+  ledc_timer_config_t pwm{};
+  pwm.speed_mode = LEDC_LOW_SPEED_MODE;
+  pwm.duty_resolution = LEDC_TIMER_8_BIT;
+  pwm.timer_num = KeepAliveLedTimer;
+  pwm.freq_hz = 2000;
+  pwm.clk_cfg = LEDC_AUTO_CLK;
+  if (ledc_timer_config(&pwm) != ESP_OK) return false;
+
+  ledc_channel_config_t led{};
+  led.gpio_num = gh::t190::StatusLed;
+  led.speed_mode = LEDC_LOW_SPEED_MODE;
+  led.channel = KeepAliveLedChannel;
+  led.timer_sel = KeepAliveLedTimer;
+  // Attach at duty 0 without inversion, so setup only ever drives GPIO0 low.
+  // Enable open drain before routing the inverted (active-low) PWM.
+  if (ledc_channel_config(&led) != ESP_OK) return false;
+  if (gpio_set_direction(gh::t190::StatusLed, GPIO_MODE_INPUT_OUTPUT_OD) != ESP_OK ||
+      gpio_set_pull_mode(gh::t190::StatusLed, GPIO_PULLUP_ONLY) != ESP_OK ||
+      gpio_set_level(gh::t190::StatusLed, 1) != ESP_OK) return false;
+  esp_rom_gpio_connect_out_signal(gh::t190::StatusLed, KeepAliveLedSignal, true, false);
+  return true;
+}
+
+void beginBootButtonAndLed() {
+  keepAliveLedPwmReady = configureKeepAlivePwm();
+  if (!keepAliveLedPwmReady) pinMode(gh::t190::StatusLed, INPUT_PULLUP);
+  esp_timer_create_args_t task{};
+  task.callback = updateKeepAliveLed;
+  task.name = "boot_button_led";
+  esp_timer_handle_t timer = nullptr;
+  if (esp_timer_create(&task, &timer) == ESP_OK &&
+      esp_timer_start_periodic(timer, KeepAliveTickUs) == ESP_OK) {
+    bootButtonTimerRunning = true;
+  } else {
+    if (timer) esp_timer_delete(timer);
+    keepAliveLedPwmReady = false;
+    pinMode(gh::t190::StatusLed, INPUT_PULLUP);
+  }
+  if (!keepAliveLedPwmReady) Serial.println("Keep-alive LED PWM unavailable");
+}
+
+void wakeBacklight(uint32_t now) {
+  backlightWokeAt = now;
+  backlightWakeActive = true;
+}
+
+void serviceBacklight() {
+  const uint32_t now = millis();
+  if (!bootButtonTimerRunning) sampleBacklightButton(now, gpio_get_level(gh::t190::StatusLed) == 0);
+  const uint32_t sinceWake = now - backlightWokeAt;
+  if (sinceWake >= BacklightOnMs) backlightWakeActive = false;
+  if (backlightPressPending.exchange(false, std::memory_order_relaxed) && backlightOnKey) {
+    wakeBacklight(now);
+  }
+#ifdef GREENHOUSE_FIRMWARE_PULL
+  using Phase = gh::FirmwareDownloadPhase;
+  const auto phase = gh::firmwareDownloadProgress().phase;
+  const bool updateActive = localFirmwareUploading || (phase != Phase::Idle && phase != Phase::Failed);
+  if (updateActive || firmwareBacklightActive || (phase == Phase::Failed && previousFirmwarePhase != phase)) {
+    wakeBacklight(now);
+  }
+  firmwareBacklightActive = updateActive;
+  previousFirmwarePhase = phase;
+#endif
+  const bool lightOn = !backlightOnKey || backlightWakeActive;
+  if (backlightLit != lightOn) {
+    gh::ttgoDisplay().setBrightness(lightOn ? gh::TftDefaultBrightness : 0);
+    backlightLit = lightOn;
+  }
+}
+
+#ifdef GREENHOUSE_FIRMWARE_PULL
+void onLocalFirmwareUpload(bool active) {
+  localFirmwareUploading = active;
+  serviceBacklight();
+}
+#endif
 #endif
 
 #if defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
@@ -311,7 +494,12 @@ uint32_t droppedHistorySamples;
 bool historyRetryPending;
 
 void queueHistoryReading(Reading reading) {
-  reading.setWifiRssi(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : gh::UnknownRssi);
+  const int wifiRssi = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : gh::UnknownRssi;
+#ifdef GREENHOUSE_LORA_GATEWAY
+  reading.setHouseSignals(wifiRssi, loraGateway.heaterOutputs());
+#else
+  reading.setWifiRssi(wifiRssi);
+#endif
   if (pendingHistoryCount == PendingHistoryCapacity) {
     pendingHistoryStart = (pendingHistoryStart + 1) % PendingHistoryCapacity;
     --pendingHistoryCount;
@@ -1472,6 +1660,64 @@ void saveSampling() {
   if (!authorize(true)) {
     return;
   }
+#if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+  // Use the settings form route already forwarded by the remote tunnel.
+  if (web.hasArg("keepAliveMode")) {
+    const String mode = web.arg("keepAliveMode");
+    if (mode == "on") keepAliveLedMode.store(KeepAliveLedMode::On);
+    else if (mode == "off") keepAliveLedMode.store(KeepAliveLedMode::Off);
+    else if (mode == "pulse") keepAliveLedMode.store(KeepAliveLedMode::Pulse);
+    else {
+      web.send(400, "text/plain", "Choose LED on, LED off, or Resume pulse.");
+      return;
+    }
+    returnToSettings();
+    return;
+  }
+  if (web.hasArg("keepAliveInterval") || web.hasArg("keepAliveBrightness")) {
+    const String intervalText = web.arg("keepAliveInterval");
+    const String brightnessText = web.arg("keepAliveBrightness");
+    const bool digitsOnly = intervalText.length() && brightnessText.length() &&
+        strspn(intervalText.c_str(), "0123456789") == intervalText.length() &&
+        strspn(brightnessText.c_str(), "0123456789") == brightnessText.length();
+    const unsigned long interval = strtoul(intervalText.c_str(), nullptr, 10);
+    const unsigned long brightness = strtoul(brightnessText.c_str(), nullptr, 10);
+    if (!digitsOnly || interval < 1 || interval > KeepAliveLedSettings::MaxInterval || brightness > UINT8_MAX) {
+      web.send(400, "text/plain", "Enter an LED interval of 1 through 3600 seconds and a brightness of 0 through 255.");
+      return;
+    }
+    const uint32_t packed = (interval << 8) | brightness;
+    if (packed != keepAliveLedConfig.load()) {
+      if (!settingsStorage || !preferences.putUInt(KeepAliveLedKey, packed)) {
+        web.send(500, "text/plain", "Could not save the LED settings to flash.");
+        return;
+      }
+      keepAliveLedConfig.store(packed);
+    }
+    returnToSettings();
+    return;
+  }
+  if (web.hasArg("backlightMode")) {
+    const String mode = web.arg("backlightMode");
+    if (mode != "always" && mode != "key") {
+      web.send(400, "text/plain", "Choose Always on or On when key pressed.");
+      return;
+    }
+    const bool onKey = mode == "key";
+    if (backlightOnKey != onKey) {
+      if (!settingsStorage || !preferences.putBool(BacklightKey, onKey)) {
+        web.send(500, "text/plain", "Could not save the backlight setting to flash.");
+        return;
+      }
+      backlightOnKey = onKey;
+      backlightWakeActive = false;
+      backlightPressPending.store(false, std::memory_order_relaxed);
+      serviceBacklight();
+    }
+    returnToSettings();
+    return;
+  }
+#endif
   const String value = web.arg("interval");
   uint16_t seconds;
   if (!RadioSettings::parseInterval(value.c_str(), seconds)) {
@@ -2446,9 +2692,15 @@ void sendHistory(size_t limit) {
       snprintf(bleRssi, sizeof(bleRssi), "%d", ble);
     }
 #endif
-    snprintf(row, sizeof(row), "%s[%lu,%d,%u,%d,%d,null,null,%s,%s]", separator,
+    char heaterState[12]{};
+#ifdef GREENHOUSE_LORA_GATEWAY
+    if (reading.hasHouseSignals()) {
+      snprintf(heaterState, sizeof(heaterState), ",null,%u", reading.heaterOutputs());
+    }
+#endif
+    snprintf(row, sizeof(row), "%s[%lu,%d,%u,%d,%d,null,null,%s,%s%s]", separator,
              static_cast<unsigned long>(readingTime(reading)), reading.probe, reading.batteryMv(),
-             static_cast<int>(reading.humidityPlusOne) - 1, reading.batteryPercent(), bleRssi, wifiRssi);
+             static_cast<int>(reading.humidityPlusOne) - 1, reading.batteryPercent(), bleRssi, wifiRssi, heaterState);
 #elif defined(GREENHOUSE_UART_ZIGBEE)
     snprintf(row, sizeof(row), "%s[%lu,%d,%u,%d,%d]", separator,
              static_cast<unsigned long>(readingTime(reading)), reading.probe, reading.batteryMv(),
@@ -2575,6 +2827,8 @@ void startWeb() {
                             false, "", led, bluetoothSettings()));
 #elif defined(GREENHOUSE_ZIGBEE_SENSOR)
                             gh::hasZigbeeSensor(zigbeeAddress), sensorStatus(), led));
+#elif defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+                            false, "", led, "", backlightOnKey, currentKeepAliveLed()));
 #elif defined(GREENHOUSE_LOCAL_PROBE) || defined(GREENHOUSE_UART_ZIGBEE) || defined(GREENHOUSE_LORA_GATEWAY)
                             false, "", led));
 #else
@@ -2606,7 +2860,11 @@ void startWeb() {
   web.on("/settings/radio", HTTP_POST, saveRadioPassword);
 #endif
 #ifdef GREENHOUSE_LILYGO_OTA
-  gh::registerFirmwareUpdate(web, preferences, settingsStorage);
+  gh::registerFirmwareUpdate(web, preferences, settingsStorage
+#if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY) && defined(GREENHOUSE_FIRMWARE_PULL)
+                             , onLocalFirmwareUpload
+#endif
+                             );
 #ifdef GREENHOUSE_FIRMWARE_PULL
   gh::registerFirmwareDownload(web, csrf);
 #endif
@@ -2679,6 +2937,14 @@ void setup() {
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
   radioSettings.begin("Gateway", "ghsettings");
   settingsStorage = preferences.begin("greenhouse", false, "ghsettings");
+#if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+  backlightOnKey = settingsStorage && preferences.getBool(BacklightKey, false);
+  if (settingsStorage) {
+    const uint32_t storedLed = preferences.getUInt(KeepAliveLedKey, KeepAliveLedDefault);
+    const uint32_t interval = storedLed >> 8;
+    if (interval >= 1 && interval <= KeepAliveLedSettings::MaxInterval) keepAliveLedConfig.store(storedLed);
+  }
+#endif
 #if defined(GREENHOUSE_TTGO_LORA) && defined(GREENHOUSE_LORA_GATEWAY)
   if (WiFi.getMode() != WIFI_OFF) gh::beginGatewaySetupPassword(preferences, settingsStorage);
 #endif
@@ -2800,6 +3066,11 @@ void setup() {
 #ifdef GREENHOUSE_LORA_GATEWAY
 #ifdef GREENHOUSE_TTGO_LORA
   gh::beginTtgoLoraDisplay();
+#ifdef GREENHOUSE_T190
+  beginBootButtonAndLed();
+  wakeBacklight(millis());
+  serviceBacklight();
+#endif
 #endif
   loraGateway.begin(history, gatewaySession);
 #elif defined(GREENHOUSE_BLE_SENSOR)
@@ -2848,6 +3119,7 @@ void setup() {
 void loop() {
 #if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
   loopWatchdog.heartbeat();
+  serviceBacklight();
 #endif
 #ifdef GREENHOUSE_TOUCH_PROXY
   serviceFactoryReset();

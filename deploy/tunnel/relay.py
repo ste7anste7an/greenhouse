@@ -8,7 +8,7 @@ import os
 import re
 from pathlib import Path
 
-from aiohttp import WSMsgType, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
 
 DEVICE_PATH = "/__tunnel"
 CATALOG_PATH = Path("/run/greenhouse/catalog/index.json")
@@ -206,7 +206,23 @@ async def firmware_catalog(path, target):
         raise web.HTTPServiceUnavailable(text="The firmware catalog is unavailable.") from None
 
 
-def create_app(token, domain, relay_token=None, gateway_target="ttgo-lora-gateway-ota"):
+def cloud_sync_page(message=""):
+    # This page is used by LAN browsers after they open the authenticated HTTPS site.
+    content = (f'<p role="status">{message}</p>' if message else
+               '<form method="post"><button>Sync to Supabase</button></form>')
+    return web.Response(
+        text='<!doctype html><html lang="en"><meta charset="utf-8">'
+             '<meta name="viewport" content="width=device-width, initial-scale=1">'
+             '<title>Sync to Supabase</title><body>'
+             '<main style="max-width:38rem;margin:3rem auto;padding:0 1rem;font:1rem system-ui">'
+             '<h1>Sync to Supabase</h1>' + content +
+             '<p><a href="/analytics/d/greenhouse-overview">Grafana dashboard</a> · '
+             '<a href="/history">Greenhouse dashboard</a></p></main></body></html>',
+        content_type="text/html", headers={"Cache-Control": "no-store"},
+    )
+
+
+def create_app(token, domain, relay_token=None, gateway_target="ttgo-lora-gateway-ota", collector_url=None):
     if gateway_target not in HOUSE_CATALOGS:
         raise ValueError("TUNNEL_GATEWAY_TARGET must identify a supported house gateway")
     relay = Relay(token, domain)
@@ -216,7 +232,34 @@ def create_app(token, domain, relay_token=None, gateway_target="ttgo-lora-gatewa
     async def house_catalog(_request):
         return await firmware_catalog(HOUSE_CATALOGS[gateway_target], gateway_target)
 
+    async def open_house_updater(_request):
+        raise web.HTTPFound(location="/firmware/online", headers={"Cache-Control": "no-store"})
+
+    # Older Settings pages show the LAN upload link on the public dashboard.
+    # Redirect the link without forwarding multipart firmware uploads.
+    app.router.add_get("/firmware", open_house_updater)
     app.router.add_get("/firmware/online/catalog", house_catalog)
+    if collector_url:
+        async def open_cloud_sync(_request):
+            return cloud_sync_page()
+
+        async def request_cloud_sync(request):
+            if request.headers.get("Origin") != relay.origin:
+                raise web.HTTPForbidden(text="Open the greenhouse dashboard on its configured HTTPS hostname.")
+            try:
+                async with ClientSession(timeout=ClientTimeout(total=3)) as client:
+                    async with client.post(collector_url, allow_redirects=False) as response:
+                        if response.status != 202:
+                            raise web.HTTPServiceUnavailable(text="The Supabase collector is unavailable.")
+            except (ClientError, TimeoutError):
+                raise web.HTTPServiceUnavailable(text="The Supabase collector is unavailable.") from None
+            message = "Sync requested. Refresh Grafana after the collector finishes."
+            if request.headers.get("Accept") == "application/json":
+                return web.json_response({"message": message}, status=202, headers={"Cache-Control": "no-store"})
+            return cloud_sync_page(message)
+
+        app.router.add_get("/cloud/sync", open_cloud_sync)
+        app.router.add_post("/cloud/sync", request_cloud_sync)
     if relay_token:
         if hmac.compare_digest(token, relay_token):
             raise ValueError("The house gateway and greenhouse relay must use different device tokens")
@@ -244,6 +287,7 @@ if __name__ == "__main__":
         create_app(
             os.environ["TUNNEL_DEVICE_TOKEN"], authority, os.getenv("TUNNEL_RELAY_TOKEN"),
             os.getenv("TUNNEL_GATEWAY_TARGET", "ttgo-lora-gateway-ota"),
+            os.getenv("TUNNEL_COLLECTOR_URL"),
         ),
         host="0.0.0.0",
         port=8080,

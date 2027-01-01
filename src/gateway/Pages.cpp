@@ -1,6 +1,9 @@
 #include "Pages.h"
 #include "GreenhouseWeb.h"
 #include "WifiSelector.h"
+#if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+#include "RemoteTunnel.h"
+#endif
 #ifdef GREENHOUSE_COMPRESSED_DASHBOARD
 #include "CompressedDashboard.h"
 #include <memory>
@@ -64,6 +67,14 @@ R"HTML(    <div class="chart-controls">
     </div>
 )HTML"
 #endif
+#if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+R"HTML(    <div id="cloud-history" hidden>
+      <button id="sync-cloud" type="button">Sync to Supabase</button>
+      <a id="grafana-dashboard">Grafana dashboard</a>
+      <p id="sync-cloud-status" class="muted" role="status" hidden></p>
+    </div>
+)HTML"
+#endif
 R"HTML(
     <div class="chart-controls">
       <div>
@@ -123,6 +134,7 @@ R"HTML(
 )HTML"
 #ifdef GREENHOUSE_LORA_GATEWAY
 R"HTML(        <th id="heater-lora-column" scope="col" hidden>LoRa uplink RSSI</th>
+        <th id="heater-1-column" scope="col">Heater 1</th><th id="heater-2-column" scope="col">Heater 2</th>
 )HTML"
 #endif
 R"HTML(      </tr></thead>
@@ -183,6 +195,7 @@ R"HTML(      </tr></thead>
 #ifdef GREENHOUSE_LORA_GATEWAY
 R"HTML(
   const heaterNumber = () => Number(element('history-metric').value.slice(6)) || 0;
+  const heaterOutput = (state, bit) => state & (bit << 2) ? state & bit ? 'ON' : 'OFF' : 'Unknown';
   const selectedRows = () => {
     const heater = heaterNumber();
     return rows.filter(row => heater ? Math.ceil(row[9] / 2) === heater : !row[9]);
@@ -341,6 +354,8 @@ R"HTML(    const heater = heaterNumber();
     element('history-title').textContent = heater ? 'Heater ' + heater + ' events' : 'Readings';
     element('battery-column').textContent = heater ? 'Command' : 'Battery';
     element('heater-lora-column').hidden = !heater;
+    element('heater-1-column').hidden = Boolean(heater);
+    element('heater-2-column').hidden = Boolean(heater);
     element('wifi-rssi-column').hidden = heater || !showWifiSignal;
 )HTML"
 #endif
@@ -376,6 +391,13 @@ R"HTML(
       row.insertCell().textContent = formatBattery(battery, batteryPercent);
       if (showBleSignal) row.insertCell().textContent = Number.isInteger(bleRssi) ? bleRssi + ' dBm' : '—';
       if (showWifiSignal) row.insertCell().textContent = Number.isInteger(wifiRssi) ? wifiRssi + ' dBm' : '—';
+)HTML"
+#ifdef GREENHOUSE_LORA_GATEWAY
+R"HTML(      row.insertCell().textContent = heaterOutput(reading[10], 1);
+      row.insertCell().textContent = heaterOutput(reading[10], 2);
+)HTML"
+#endif
+R"HTML(
     }
     element('range').textContent = (offset + 1) + '–' + Math.min(offset + pageSize, visibleRows.length) + ' of ' + visibleRows.length;
     element('newer').disabled = offset === 0;
@@ -502,8 +524,8 @@ R"HTML(
       element('temperature').textContent = data.latest === null ? '—' : formatTemperature(data.latest);
 )HTML"
 #ifdef GREENHOUSE_LORA_GATEWAY
-R"HTML(      const output = bit => data.heaterState & (bit << 2) ? data.heaterState & bit ? 'ON' : 'OFF' : 'Unknown';
-      element('heater-states').textContent = 'Last heater commands · Heater 1: ' + output(1) + ' · Heater 2: ' + output(2);
+R"HTML(      element('heater-states').textContent = 'Last heater commands · Heater 1: ' + heaterOutput(data.heaterState, 1)
+        + ' · Heater 2: ' + heaterOutput(data.heaterState, 2);
 )HTML"
 #endif
 R"HTML(
@@ -578,6 +600,37 @@ R"HTML(
   element('zoom-in').onclick = () => zoomBy(0.5);
   element('zoom-out').onclick = () => zoomBy(2);
   window.addEventListener('resize', renderHistory);
+)HTML"
+#if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+R"HTML(  const cloudOrigin = element('cloud-config')?.dataset.origin;
+  if (cloudOrigin) {
+    const syncUrl = new URL('/cloud/sync', cloudOrigin);
+    const syncButton = element('sync-cloud');
+    const syncStatus = element('sync-cloud-status');
+    element('grafana-dashboard').href = new URL('/analytics/d/greenhouse-overview', cloudOrigin);
+    element('cloud-history').hidden = false;
+    syncButton.onclick = async () => {
+      if (location.origin !== syncUrl.origin) {
+        window.open(syncUrl.href, '_blank', 'noopener');
+        return;
+      }
+      syncButton.disabled = true;
+      syncStatus.hidden = false;
+      syncStatus.textContent = 'Requesting sync…';
+      try {
+        const response = await fetch(syncUrl, {method: 'POST', headers: {Accept: 'application/json'}});
+        if (!response.ok) throw new Error('Sync request failed');
+        syncStatus.textContent = (await response.json()).message;
+      } catch {
+        syncStatus.textContent = 'Could not start sync. Try again.';
+      } finally {
+        syncButton.disabled = false;
+      }
+    };
+  }
+)HTML"
+#endif
+R"HTML(
   refresh();
 </script></body></html>
 )HTML";
@@ -588,7 +641,11 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
                     bool lowerAlert, bool upperAlert, bool offlineAlert, const String& pushStatus,
                     uint16_t interval, bool paired,
                     const char* pairingStatus, const TemperatureLedSettings* temperatureLed,
-                    const String& bluetooth) {
+                    const String& bluetooth
+#if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+                    , bool backlightOnKey, const KeepAliveLedSettings& keepAliveLed
+#endif
+                    ) {
   const String field = String(F("<input type=\"hidden\" name=\"csrf\" value=\"")) + csrf + F("\">");
   String page;
   page.reserve(temperatureLed ? 7500 + bluetooth.length() : 6500);
@@ -621,6 +678,42 @@ String settingsPage(const String& csrf, const char* ssid, bool wifiPasswordSaved
 #endif
 #ifdef GREENHOUSE_FIRMWARE_PULL
   page += F("<p><a href=\"/firmware/online\">Online firmware update</a></p>");
+#endif
+#if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+  page += F("<section><h2>Display backlight</h2>"
+            "<p class=\"muted\">In key mode, the display stays lit for 30 seconds after boot, a press of the lower BOOT button, "
+            "or a firmware update. It stays lit throughout an update.</p>"
+            "<form method=\"post\" action=\"/settings/sampling\">");
+  page += field;
+  page += F("<label for=\"backlightMode\">Backlight mode</label>"
+            "<select id=\"backlightMode\" name=\"backlightMode\"><option value=\"always\"");
+  if (!backlightOnKey) page += F(" selected");
+  page += F(">Always on</option><option value=\"key\"");
+  if (backlightOnKey) page += F(" selected");
+  page += F(">On when key pressed</option></select><button>Save backlight</button></form></section>");
+
+  page += F("<section><h2>Keep-alive LED</h2>"
+            "<p class=\"muted\">Brightness 0 turns the LED off.</p>"
+            "<form method=\"post\" action=\"/settings/sampling\">");
+  page += field;
+  page += F("<label for=\"keepAliveInterval\">Pulse interval (seconds)</label>"
+            "<input id=\"keepAliveInterval\" name=\"keepAliveInterval\" type=\"number\" min=\"1\" max=\"");
+  page += String(KeepAliveLedSettings::MaxInterval);
+  page += F("\" required value=\"");
+  page += String(keepAliveLed.intervalSeconds);
+  page += F("\"><label for=\"keepAliveBrightness\">Peak brightness (0–255)</label>"
+            "<input id=\"keepAliveBrightness\" name=\"keepAliveBrightness\" type=\"number\" min=\"0\" max=\"255\" required value=\"");
+  page += String(keepAliveLed.brightness);
+  page += F("\"><button>Save LED settings</button></form>"
+            "<form method=\"post\" action=\"/settings/sampling\">");
+  page += field;
+  page += F("<button name=\"keepAliveMode\" value=\"on\"");
+  if (keepAliveLed.mode == KeepAliveLedMode::On) page += F(" disabled");
+  page += F(">LED on</button> <button name=\"keepAliveMode\" value=\"off\"");
+  if (keepAliveLed.mode == KeepAliveLedMode::Off) page += F(" disabled");
+  page += F(">LED off</button> <button name=\"keepAliveMode\" value=\"pulse\"");
+  if (keepAliveLed.mode == KeepAliveLedMode::Pulse) page += F(" disabled");
+  page += F(">Resume pulse</button></form></section>");
 #endif
 #ifdef GREENHOUSE_FIXED_WIFI
   page += F("<section><h2>Home Wi-Fi</h2><p>");
@@ -834,6 +927,13 @@ void sendDashboard(WebServer& web) {
     source += compressedSize;
   }
 #else
+#if defined(GREENHOUSE_T190) && defined(GREENHOUSE_LORA_GATEWAY)
+  const String origin = gh::remoteDashboardOrigin();
+  if (!origin.isEmpty()) {
+    web.sendContent(String(F("<template id=\"cloud-config\" data-origin=\"")) +
+                    escapeHtml(origin) + F("\"></template>"));
+  }
+#endif
   web.sendContent_P(Dashboard);
 #endif
   web.sendContent("");

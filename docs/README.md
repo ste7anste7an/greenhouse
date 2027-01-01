@@ -5,6 +5,8 @@ deployment paths, and outstanding checks.
 
 ## LoRa gateway installation
 
+[In-house node (T190) en Greenhouse node (C6L) · Nederlandse handleiding (PDF)](installation/handleiding-greenhouse-c6l-t190.pdf)
+
 1. [Greenhouse installation (PNG)](installation/01-greenhouse-installation.png)
 2. [House gateway installation (PNG)](installation/02-house-gateway-installation.png)
 

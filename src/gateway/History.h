@@ -46,10 +46,35 @@ struct Reading {
 
   int wifiRssi() const {
     const uint32_t tag = nodeSession ^ gatewaySession;
-    return isLive() && (tag & ~RssiMagnitudeMask) == WifiRssiTag
-        ? -static_cast<int>(tag & RssiMagnitudeMask)
-        : gh::UnknownRssi;
+    const uint32_t magnitude = tag & RssiMagnitudeMask;
+    bool tagged = (tag & ~RssiMagnitudeMask) == WifiRssiTag;
+#ifdef GREENHOUSE_LORA_GATEWAY
+    tagged = tagged || hasHouseSignals();
+#endif
+    return isLive() && tagged && magnitude ? -static_cast<int>(magnitude) : gh::UnknownRssi;
   }
+
+#ifdef GREENHOUSE_LORA_GATEWAY
+  // Store four heater output bits alongside Wi-Fi RSSI in the redundant session field.
+  static constexpr uint32_t HouseSignalsTag = 0x48435000U;
+  static constexpr uint32_t HeaterOutputsMask = 0xfU;
+  static constexpr unsigned HeaterOutputsShift = 7;
+  static constexpr uint32_t HouseSignalsMask = (HeaterOutputsMask << HeaterOutputsShift) | RssiMagnitudeMask;
+
+  void setHouseSignals(int wifiRssi, unsigned heaterOutputs) {
+    const uint32_t magnitude = gh::validRssi(wifiRssi) ? static_cast<uint32_t>(-wifiRssi) : 0;
+    nodeSession = gatewaySession ^ (HouseSignalsTag | ((heaterOutputs & HeaterOutputsMask) << HeaterOutputsShift) |
+                                    magnitude);
+  }
+
+  bool hasHouseSignals() const {
+    return isLive() && ((nodeSession ^ gatewaySession) & ~HouseSignalsMask) == HouseSignalsTag;
+  }
+
+  unsigned heaterOutputs() const {
+    return hasHouseSignals() ? ((nodeSession ^ gatewaySession) >> HeaterOutputsShift) & HeaterOutputsMask : 0;
+  }
+#endif
 #endif
 
   uint16_t batteryMv() const {

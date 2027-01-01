@@ -1,0 +1,171 @@
+{
+  "uid": "greenhouse-analysis",
+  "title": "Greenhouse statistics",
+  "tags": [
+    "greenhouse"
+  ],
+  "timezone": "Europe/Amsterdam",
+  "schemaVersion": 41,
+  "time": {
+    "from": "now-7d",
+    "to": "now"
+  },
+  "refresh": "5m",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Daily temperature",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "postgres",
+        "uid": "greenhouse-supabase"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "greenhouse-supabase"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT date_trunc('day', observed_at, 'Europe/Amsterdam') AS \"time\", min(temperature_c) AS \"Min\", avg(temperature_c) AS \"Mean\", max(temperature_c) AS \"Max\" FROM public.greenhouse_history WHERE $__timeFilter(observed_at) AND gateway_id = 'house-t190' AND heater_action IS NULL GROUP BY 1 ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "celsius",
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 2,
+      "title": "Daily humidity",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "postgres",
+        "uid": "greenhouse-supabase"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "greenhouse-supabase"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT date_trunc('day', observed_at, 'Europe/Amsterdam') AS \"time\", min(humidity_pct) AS \"Min\", avg(humidity_pct) AS \"Mean\", max(humidity_pct) AS \"Max\" FROM public.greenhouse_history WHERE $__timeFilter(observed_at) AND gateway_id = 'house-t190' AND heater_action IS NULL GROUP BY 1 ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 3,
+      "title": "Radio signals",
+      "description": "LoRa signal is available on heater command events.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "postgres",
+        "uid": "greenhouse-supabase"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 9,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "greenhouse-supabase"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT $__timeGroupAlias(observed_at, $__interval), avg(ble_rssi_dbm) AS \"BLE\", avg(wifi_rssi_dbm) AS \"House Wi-Fi\", avg(lora_rssi_dbm) AS \"LoRa\" FROM public.greenhouse_history WHERE $__timeFilter(observed_at) AND gateway_id = 'house-t190' GROUP BY 1 ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "dBm",
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 4,
+      "title": "Heater commands",
+      "description": "",
+      "type": "table",
+      "datasource": {
+        "type": "postgres",
+        "uid": "greenhouse-supabase"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 17,
+        "w": 24,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "greenhouse-supabase"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT observed_at AS \"Time\", CASE heater_action WHEN 1 THEN 'Heater 1 ON' WHEN 2 THEN 'Heater 1 OFF' WHEN 3 THEN 'Heater 2 ON' WHEN 4 THEN 'Heater 2 OFF' END AS \"Command\", CASE heater_source WHEN 0 THEN 'Temperature trigger' WHEN 1 THEN 'Greenhouse' WHEN 2 THEN 'House' END AS \"Source\", lora_rssi_dbm AS \"LoRa (dBm)\" FROM public.greenhouse_history WHERE $__timeFilter(observed_at) AND gateway_id = 'house-t190' AND heater_action IS NOT NULL ORDER BY observed_at DESC LIMIT 200"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {}
+    }
+  ],
+  "links": [
+    {
+      "title": "Overview",
+      "type": "link",
+      "url": "/analytics/d/greenhouse-overview"
+    }
+  ]
+}

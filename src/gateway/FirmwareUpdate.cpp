@@ -55,6 +55,7 @@ void setUploadProgress(gh::FirmwareDownloadPhase phase, uint8_t percent = 0) {
 #ifdef GREENHOUSE_FIRMWARE_PULL
 std::atomic<bool> firmwareWriterBusy{false};
 bool localWriter = false;
+void (*localUploadListener)(bool) = nullptr;
 constexpr char PendingPasswordKey[] = "otaNextLogin";
 struct PendingPassword {
   uint32_t partitionAddress;
@@ -97,6 +98,7 @@ void resetUpload() {
   if (localWriter) {
     localWriter = false;
     gh::releaseFirmwareWriter();
+    if (localUploadListener) localUploadListener(false);
   }
 #endif
 }
@@ -116,6 +118,7 @@ void receiveUpload(WebServer& web) {
 #ifdef GREENHOUSE_FIRMWARE_PULL
       if (!gh::claimFirmwareWriter()) return;
       localWriter = true;
+      if (localUploadListener) localUploadListener(true);
 #endif
       updatePartition = esp_ota_get_next_update_partition(nullptr);
       if (!updatePartition ||
@@ -205,7 +208,14 @@ gh::FirmwareDownloadProgress gh::firmwareUpdateProgress() {
 }
 #endif
 
-void gh::registerFirmwareUpdate(WebServer& web, Preferences& settings, bool settingsReady) {
+void gh::registerFirmwareUpdate(WebServer& web, Preferences& settings, bool settingsReady
+#ifdef GREENHOUSE_FIRMWARE_PULL
+                                , void (*onLocalUpload)(bool)
+#endif
+                                ) {
+#ifdef GREENHOUSE_FIRMWARE_PULL
+  localUploadListener = onLocalUpload;
+#endif
   if (settingsReady) {
     updateSettings = &settings;
     updatePassword = settings.getString(PasswordKey);

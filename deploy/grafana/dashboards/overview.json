@@ -1,0 +1,263 @@
+{
+  "uid": "greenhouse-overview",
+  "title": "Greenhouse overview",
+  "tags": [
+    "greenhouse"
+  ],
+  "timezone": "Europe/Amsterdam",
+  "schemaVersion": 41,
+  "time": {
+    "from": "now-1d",
+    "to": "now"
+  },
+  "refresh": "5m",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Latest temperature",
+      "description": "",
+      "type": "stat",
+      "datasource": {
+        "type": "postgres",
+        "uid": "greenhouse-supabase"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 8,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "greenhouse-supabase"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT temperature_c FROM public.greenhouse_history WHERE gateway_id = 'house-t190' AND heater_action IS NULL ORDER BY observed_at DESC LIMIT 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "celsius",
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 2,
+      "title": "Latest humidity",
+      "description": "",
+      "type": "stat",
+      "datasource": {
+        "type": "postgres",
+        "uid": "greenhouse-supabase"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 0,
+        "w": 8,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "greenhouse-supabase"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT humidity_pct FROM public.greenhouse_history WHERE gateway_id = 'house-t190' AND heater_action IS NULL ORDER BY observed_at DESC LIMIT 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 3,
+      "title": "Latest saved reading",
+      "description": "",
+      "type": "stat",
+      "datasource": {
+        "type": "postgres",
+        "uid": "greenhouse-supabase"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 8,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "greenhouse-supabase"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT extract(epoch FROM max(observed_at)) * 1000 FROM public.greenhouse_history WHERE gateway_id = 'house-t190' AND heater_action IS NULL"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "dateTimeFromNow",
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 4,
+      "title": "Temperature",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "postgres",
+        "uid": "greenhouse-supabase"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "greenhouse-supabase"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT $__timeGroupAlias(observed_at, $__interval), avg(temperature_c) AS \"Temperature\" FROM public.greenhouse_history WHERE $__timeFilter(observed_at) AND gateway_id = 'house-t190' AND heater_action IS NULL GROUP BY 1 ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "celsius",
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 5,
+      "title": "Relative humidity",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "postgres",
+        "uid": "greenhouse-supabase"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 4,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "greenhouse-supabase"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT $__timeGroupAlias(observed_at, $__interval), avg(humidity_pct) AS \"Humidity\" FROM public.greenhouse_history WHERE $__timeFilter(observed_at) AND gateway_id = 'house-t190' AND heater_action IS NULL GROUP BY 1 ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 6,
+      "title": "Heater states",
+      "description": "Commanded states reported by the relay. Gaps indicate an unknown state.",
+      "type": "state-timeline",
+      "datasource": {
+        "type": "postgres",
+        "uid": "greenhouse-supabase"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 13,
+        "w": 24,
+        "h": 6
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "greenhouse-supabase"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT observed_at AS \"time\", CASE heater_1_on WHEN true THEN 'ON' WHEN false THEN 'OFF' END AS \"Heater 1\", CASE heater_2_on WHEN true THEN 'ON' WHEN false THEN 'OFF' END AS \"Heater 2\" FROM public.greenhouse_history WHERE $__timeFilter(observed_at) AND gateway_id = 'house-t190' AND heater_action IS NULL ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "—",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "ON": {
+                  "text": "ON",
+                  "color": "green"
+                },
+                "OFF": {
+                  "text": "OFF",
+                  "color": "dark-gray"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "mergeValues": true,
+        "rowHeight": 0.8
+      }
+    }
+  ],
+  "links": [
+    {
+      "title": "Daily statistics and heater events",
+      "type": "link",
+      "url": "/analytics/d/greenhouse-analysis"
+    }
+  ]
+}
